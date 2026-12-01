@@ -13,7 +13,7 @@ The board plugs into SP1 with no console modification. A single USB-C cable runs
 
 ### Board blocks
 
-- **SP1 edge connector and outline.** Board thickness, key, gold fingers and bevel come from the open ETH2GC and SD2SP2 designs, then get checked on a real console. The board may extend out of the back of the console so the modules sit outside the bay.
+- **SP1 edge connector and outline.** Board thickness, key, gold fingers and bevel come from open SP1 board designs (ETH2GC and SD2SP2 are SP2 boards; see [exi-facts.md](exi-facts.md#edge-connector-geometry)), then get checked on a real console. The board may extend out of the back of the console so the modules sit outside the bay.
 - **Analyzer.** A castellated RP2350 module with USB-C, soldered down. It is powered from USB only, so it runs while the console is off, can capture from the moment the console powers on, and never loads the console's 3.3 V rail. A bare RP2350 is a possible v2.
 - **Tap buffer.** A 74LVC244A with power-off isolation (Ioff), powered from the analyzer's 3.3 V. Series resistors (about 33 to 100 Ω, tuned on the bench) sit next to the edge connector to keep stubs short.
   - **Channels:** CLK, DO, DI, CS, INT, EXTIN, plus two spares.
@@ -152,7 +152,7 @@ M0 and M1 need no console. M2 can run alongside them.
   - **Stability:** the APIs are pre-1.0.
   - **Fallback:** M1 is the checkpoint, and C is the fallback.
 - **Mixed-target workspace.** `sp1der-fw` targets `thumbv8m.main-none-eabihf`, while the host crates target native and WASM. A bare `cargo build` or `cargo clippy` at the workspace root will mix targets. M0 must settle this, using `default-members`, per-crate target configuration, or a separate firmware workspace.
-- **SP1 pinout and mechanics.** Published pin tables disagree on numbering. Copy the geometry from the ETH2GC and SD2SP2 board files, continuity-check it, and fit-test a blank board before the full order.
+- **SP1 pinout and mechanics.** Published pin tables disagree on numbering. Copy the geometry from the open SP1 board files listed in [exi-facts.md](exi-facts.md#edge-connector-geometry), continuity-check it, and fit-test a blank board before the full order.
 - **Probe loading and back-powering.** Short stubs, the Ioff buffer, series resistors, and the DUT power jumper protect against this. Check that Swiss still boots and reads SD with the board fitted.
 - **Burst rate versus USB.** Long DMA bursts can exceed about 1 MB/s. Fallbacks: on-device compaction, narrower triggers, or a module with PSRAM.
 - **Timestamp correlation.** The scheme that ties CS-edge timestamps to data words isn't designed yet.
