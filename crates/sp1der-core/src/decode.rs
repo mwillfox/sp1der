@@ -13,8 +13,11 @@
 //! - The time is relative to the capture start.
 //! - `cs2` is the chip select; `cs-` means no chip select was visible.
 //! - The clock is the measured estimate; `?MHz` means unknown.
-//! - DO and DI bytes are padded with `--` to the same width, and cut to
-//!   [`DecodeOptions::max_bytes`] columns with a `+N` count of the rest.
+//! - DO and DI bytes line up column by column (byte `i` of each direction
+//!   is clocked at the same time). The shorter side is padded with `--`
+//!   (not driven or not captured). Both are cut to
+//!   [`DecodeOptions::max_bytes`] columns; a side with more bytes ends in a
+//!   `+N` count of the bytes not shown.
 //! - A run of two or more transactions identical to the one before (see
 //!   [`Transaction::same_traffic`]) collapses into one `xN identical` line,
 //!   giving the time of the next shown record after the run, or `to end of
@@ -95,16 +98,15 @@ pub fn format_transaction(index: u64, t: &Transaction, max_bytes: usize) -> Stri
         s.push_str("(no data)");
     } else {
         let shown = n.min(max_bytes.max(1));
-        let more = n - shown;
         s.push_str("out ");
         text::hex_cols(&mut s, &t.out, shown);
-        if more > 0 {
-            s.push_str(&format!(" +{more}"));
+        if t.out.len() > shown {
+            s.push_str(&format!(" +{}", t.out.len() - shown));
         }
         s.push_str(" | in ");
         text::hex_cols(&mut s, &t.inp, shown);
-        if more > 0 {
-            s.push_str(&format!(" +{more}"));
+        if t.inp.len() > shown {
+            s.push_str(&format!(" +{}", t.inp.len() - shown));
         }
     }
     if t.flags & tx_flags::TRUNCATED != 0 {
@@ -371,7 +373,7 @@ mod tests {
         };
         assert_eq!(
             format_transaction(7, &t, 4),
-            "#0007  +0ns  cs-  ?MHz  out ab ab ab -- +6 | in 00 01 02 03 +6  [truncated]  [flags 0x40]"
+            "#0007  +0ns  cs-  ?MHz  out ab ab ab -- | in 00 01 02 03 +6  [truncated]  [flags 0x40]"
         );
         let empty = Transaction {
             out: vec![],
