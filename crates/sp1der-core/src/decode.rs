@@ -1,0 +1,571 @@
+//! Generic EXI decoder: one compact line per transaction.
+//!
+//! Line format (see `docs/architecture.md`, "CLI"):
+//!
+//! ```text
+//! #0012  +1.204ms  cs2  27.0MHz  out 00 00 00 00 | in 04 02 02 00
+//! #0013  +1.209ms  cs2  27.0MHz  out 80 00 00 00 | in -- -- -- --
+//! #0014  +1.215ms  cs2  x37 identical, next at +3.410ms
+//! ```
+//!
+//! - `#0012` is the record's index in the file (0-based, counting every
+//!   record), so it stays stable under filters and paging.
+//! - The time is relative to the capture start.
+//! - `cs2` is the chip select; `cs-` means no chip select was visible.
+//! - The clock is the measured estimate; `?MHz` means unknown.
+//! - DO and DI bytes are padded with `--` to the same width, and cut to
+//!   [`DecodeOptions::max_bytes`] columns with a `+N` count of the rest.
+//! - A run of two or more transactions identical to the one before (see
+//!   [`Transaction::same_traffic`]) collapses into one `xN identical` line,
+//!   giving the time of the next shown record after the run, or `to end of
+//!   capture` when nothing follows it.
+//!
+//! Output is bounded: at most [`DecodeOptions::limit`] lines, after which
+//! [`DecodeSummary::next_offset`] says where to continue.
+
+use std::io::Write;
+
+use sp1der_proto::{ChipSelect, tx_flags};
+
+use crate::model::{Record, Transaction};
+use crate::sp1cap::{CaptureError, Header};
+use crate::text;
+
+/// Default maximum number of output lines.
+pub const DEFAULT_LIMIT: usize = 200;
+
+/// Default maximum number of byte columns shown per direction.
+pub const DEFAULT_MAX_BYTES: usize = 16;
+
+/// Minimum number of identical repeats that collapse into one line. A
+/// single repeat prints normally, since collapsing it saves nothing.
+pub const MIN_COLLAPSE_RUN: u64 = 2;
+
+/// What to print.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodeOptions {
+    /// Skip records whose index is below this.
+    pub offset: u64,
+    /// Maximum number of lines to print. At least one line is printed when
+    /// there is anything to print, even if this is 0.
+    pub limit: usize,
+    /// Show only transactions with this chip select. Overflow and unknown
+    /// records are always shown, because they affect every device.
+    pub cs: Option<ChipSelect>,
+    /// Collapse runs of identical transactions.
+    pub collapse: bool,
+    /// Maximum byte columns per direction (at least 1).
+    pub max_bytes: usize,
+}
+
+impl Default for DecodeOptions {
+    fn default() -> Self {
+        DecodeOptions {
+            offset: 0,
+            limit: DEFAULT_LIMIT,
+            cs: None,
+            collapse: true,
+            max_bytes: DEFAULT_MAX_BYTES,
+        }
+    }
+}
+
+/// What a decode run did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DecodeSummary {
+    /// Lines written.
+    pub lines: usize,
+    /// Records read from the input, including skipped and filtered ones.
+    pub records_read: u64,
+    /// When the line limit stopped output early: the index of the first
+    /// record not shown. Pass it as the next offset to continue.
+    pub next_offset: Option<u64>,
+}
+
+/// Format one transaction line.
+pub fn format_transaction(index: u64, t: &Transaction, max_bytes: usize) -> String {
+    let mut s = format!(
+        "#{index:04}  {}  {}  {}  ",
+        text::rel_time(t.timestamp_ns),
+        format_cs(t.cs),
+        text::hz(t.clock_hz)
+    );
+    let n = t.out.len().max(t.inp.len());
+    if n == 0 {
+        s.push_str("(no data)");
+    } else {
+        let shown = n.min(max_bytes.max(1));
+        let more = n - shown;
+        s.push_str("out ");
+        text::hex_cols(&mut s, &t.out, shown);
+        if more > 0 {
+            s.push_str(&format!(" +{more}"));
+        }
+        s.push_str(" | in ");
+        text::hex_cols(&mut s, &t.inp, shown);
+        if more > 0 {
+            s.push_str(&format!(" +{more}"));
+        }
+    }
+    if t.flags & tx_flags::TRUNCATED != 0 {
+        s.push_str("  [truncated]");
+    }
+    let unknown = t.flags & !tx_flags::TRUNCATED;
+    if unknown != 0 {
+        s.push_str(&format!("  [flags {unknown:#04x}]"));
+    }
+    s
+}
+
+/// Format a chip select as `cs2`, or `cs-` for none.
+pub fn format_cs(cs: ChipSelect) -> String {
+    match cs.device() {
+        Some(n) => format!("cs{n}"),
+        None => "cs-".to_string(),
+    }
+}
+
+/// Format any record as one line.
+pub fn format_record(index: u64, record: &Record, max_bytes: usize) -> String {
+    match record {
+        Record::Transaction(t) => format_transaction(index, t, max_bytes),
+        Record::Overflow(o) => {
+            let what = if o.lost == 0 {
+                "unknown number of transactions lost".to_string()
+            } else {
+                format!("{} transactions lost", o.lost)
+            };
+            format!(
+                "#{index:04}  {}  OVERFLOW  {what}",
+                text::rel_time(o.timestamp_ns)
+            )
+        }
+        Record::Unknown { kind, body } => {
+            format!(
+                "#{index:04}  unknown record kind {kind:#04x} ({} bytes), skipped",
+                body.len()
+            )
+        }
+    }
+}
+
+/// One-line summary of a capture header, starting with `#`.
+pub fn header_line(version: (u16, u16), h: &Header) -> String {
+    let mut s = format!("# sp1cap {}.{}", version.0, version.1);
+    let opt = |v: &Option<String>| {
+        v.as_deref()
+            .map(text::one_line)
+            .unwrap_or_else(|| "-".into())
+    };
+    s.push_str(&format!("  source={}", opt(&h.source)));
+    s.push_str(&format!("  fw={}", opt(&h.firmware)));
+    match h.nominal_clock_hz {
+        Some(hz) => s.push_str(&format!("  nominal={}", text::hz(hz))),
+        None => s.push_str("  nominal=-"),
+    }
+    match h.start_time_unix_ns {
+        Some(t) => s.push_str(&format!("  start={}", text::utc(t))),
+        None => s.push_str("  start=-"),
+    }
+    if !h.pin_map.is_empty() {
+        let pins: Vec<String> = h
+            .pin_map
+            .iter()
+            .map(|p| match p.signal.name() {
+                Some(name) => format!("{name}:{}", p.gpio),
+                None => format!("sig{}:{}", p.signal.0, p.gpio),
+            })
+            .collect();
+        s.push_str(&format!("  pins={}", pins.join(",")));
+    }
+    s
+}
+
+struct Run {
+    first_index: u64,
+    first: Transaction,
+    count: u64,
+}
+
+struct Printer<'a, W> {
+    out: &'a mut W,
+    opts: &'a DecodeOptions,
+    lines: usize,
+}
+
+impl<W: Write> Printer<'_, W> {
+    /// Write a line unless the limit is reached. Returns whether it was
+    /// written.
+    fn line(&mut self, s: &str) -> Result<bool, CaptureError> {
+        if self.lines >= self.opts.limit.max(1) {
+            return Ok(false);
+        }
+        writeln!(self.out, "{s}")?;
+        self.lines += 1;
+        Ok(true)
+    }
+
+    /// Print a pending run. `then` is the timestamp of the record after it,
+    /// if any. Returns whether it fit.
+    fn flush_run(&mut self, run: Run, then: Option<u64>) -> Result<bool, CaptureError> {
+        if run.count < MIN_COLLAPSE_RUN {
+            // Only one repeat: print it as a normal line.
+            let line = format_transaction(run.first_index, &run.first, self.opts.max_bytes);
+            return self.line(&line);
+        }
+        let tail = match then {
+            Some(ts) => format!("next at {}", text::rel_time(ts)),
+            None => "to end of capture".to_string(),
+        };
+        let line = format!(
+            "#{:04}  {}  {}  x{} identical, {tail}",
+            run.first_index,
+            text::rel_time(run.first.timestamp_ns),
+            format_cs(run.first.cs),
+            run.count,
+        );
+        self.line(&line)
+    }
+}
+
+/// Decode records into lines.
+///
+/// `records` yields records in file order (index = position). Lines go to
+/// `out`. If `records` yields an error, lines decoded before it are written
+/// first (including any pending collapsed run), then the error is returned.
+pub fn decode<I, W>(
+    records: I,
+    opts: &DecodeOptions,
+    out: &mut W,
+) -> Result<DecodeSummary, CaptureError>
+where
+    I: IntoIterator<Item = Result<Record, CaptureError>>,
+    W: Write,
+{
+    let mut p = Printer {
+        out,
+        opts,
+        lines: 0,
+    };
+    let mut summary = DecodeSummary::default();
+    // Last transaction printed (or collapsed into), for repeat detection.
+    let mut base: Option<Transaction> = None;
+    let mut run: Option<Run> = None;
+
+    for (index, item) in records.into_iter().enumerate() {
+        let index = index as u64;
+        let record = match item {
+            Ok(r) => r,
+            Err(e) => {
+                if let Some(r) = run.take() {
+                    p.flush_run(r, None)?;
+                }
+                return Err(e);
+            }
+        };
+        summary.records_read += 1;
+        if index < opts.offset {
+            continue;
+        }
+        if let (Some(cs), Record::Transaction(t)) = (opts.cs, &record)
+            && t.cs != cs
+        {
+            continue;
+        }
+
+        if opts.collapse
+            && let (Record::Transaction(t), Some(b)) = (&record, &base)
+            && t.same_traffic(b)
+        {
+            match &mut run {
+                Some(r) => r.count += 1,
+                None => {
+                    run = Some(Run {
+                        first_index: index,
+                        first: t.clone(),
+                        count: 1,
+                    })
+                }
+            }
+            continue;
+        }
+
+        if let Some(r) = run.take() {
+            let first_index = r.first_index;
+            if !p.flush_run(r, record.timestamp_ns())? {
+                summary.next_offset = Some(first_index);
+                break;
+            }
+        }
+        let line = format_record(index, &record, opts.max_bytes);
+        if !p.line(&line)? {
+            summary.next_offset = Some(index);
+            break;
+        }
+        base = match record {
+            Record::Transaction(t) => Some(t),
+            _ => None,
+        };
+    }
+
+    if let Some(r) = run.take() {
+        let first_index = r.first_index;
+        if !p.flush_run(r, None)? {
+            summary.next_offset = Some(first_index);
+        }
+    }
+    summary.lines = p.lines;
+    Ok(summary)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::OverflowRecord;
+
+    fn run(records: Vec<Record>, opts: &DecodeOptions) -> (String, DecodeSummary) {
+        let mut out = Vec::new();
+        let s = decode(records.into_iter().map(Ok), opts, &mut out).unwrap();
+        (String::from_utf8(out).unwrap(), s)
+    }
+
+    fn poll(ts: u64) -> Record {
+        Record::tx(ts, 27_000_000, ChipSelect(2), &[0x80, 0, 0, 0], &[])
+    }
+
+    #[test]
+    fn transaction_line_matches_architecture_example() {
+        let t = Transaction {
+            timestamp_ns: 1_204_000,
+            clock_hz: 27_000_000,
+            cs: ChipSelect(2),
+            flags: 0,
+            out: vec![0, 0, 0, 0],
+            inp: vec![0x04, 0x02, 0x02, 0x00],
+        };
+        assert_eq!(
+            format_transaction(12, &t, 16),
+            "#0012  +1.204ms  cs2  27.0MHz  out 00 00 00 00 | in 04 02 02 00"
+        );
+        let t = Transaction {
+            timestamp_ns: 1_209_000,
+            out: vec![0x80, 0, 0, 0],
+            inp: vec![],
+            ..t
+        };
+        assert_eq!(
+            format_transaction(13, &t, 16),
+            "#0013  +1.209ms  cs2  27.0MHz  out 80 00 00 00 | in -- -- -- --"
+        );
+    }
+
+    #[test]
+    fn long_transactions_are_cut() {
+        let t = Transaction {
+            timestamp_ns: 0,
+            clock_hz: 0,
+            cs: ChipSelect::NONE,
+            flags: tx_flags::TRUNCATED | 0x40,
+            out: vec![0xAB; 3],
+            inp: (0..10).collect(),
+        };
+        assert_eq!(
+            format_transaction(7, &t, 4),
+            "#0007  +0ns  cs-  ?MHz  out ab ab ab -- +6 | in 00 01 02 03 +6  [truncated]  [flags 0x40]"
+        );
+        let empty = Transaction {
+            out: vec![],
+            inp: vec![],
+            flags: 0,
+            ..t
+        };
+        assert_eq!(
+            format_transaction(10_000, &empty, 4),
+            "#10000  +0ns  cs-  ?MHz  (no data)"
+        );
+    }
+
+    #[test]
+    fn collapses_runs_with_next_timestamp() {
+        let mut recs = vec![poll(1_000)];
+        for i in 1..=37 {
+            recs.push(poll(1_000 + i * 5_000));
+        }
+        recs.push(Record::tx(3_410_000, 27_000_000, ChipSelect(2), &[0], &[1]));
+        let (s, sum) = run(recs, &DecodeOptions::default());
+        let lines: Vec<&str> = s.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(
+            lines[1],
+            "#0001  +6.000us  cs2  x37 identical, next at +3.410ms"
+        );
+        assert!(lines[2].starts_with("#0038  +3.410ms"));
+        assert_eq!(sum.lines, 3);
+        assert_eq!(sum.records_read, 39);
+        assert_eq!(sum.next_offset, None);
+    }
+
+    #[test]
+    fn single_repeat_prints_normally_and_run_at_end() {
+        let (s, _) = run(
+            vec![
+                poll(0),
+                poll(10),
+                Record::tx(20, 0, ChipSelect(2), &[1], &[]),
+            ],
+            &DecodeOptions::default(),
+        );
+        assert_eq!(s.lines().count(), 3);
+        assert!(
+            s.lines()
+                .nth(1)
+                .unwrap()
+                .starts_with("#0001  +10ns  cs2  27.0MHz  out 80")
+        );
+
+        let (s, _) = run(vec![poll(0), poll(10), poll(20)], &DecodeOptions::default());
+        assert_eq!(
+            s.lines().nth(1).unwrap(),
+            "#0001  +10ns  cs2  x2 identical, to end of capture"
+        );
+    }
+
+    #[test]
+    fn no_collapse_prints_everything() {
+        let opts = DecodeOptions {
+            collapse: false,
+            ..Default::default()
+        };
+        let (s, _) = run((0..5).map(poll).collect(), &opts);
+        assert_eq!(s.lines().count(), 5);
+    }
+
+    #[test]
+    fn overflow_breaks_a_run() {
+        let recs = vec![
+            poll(0),
+            poll(1),
+            Record::Overflow(OverflowRecord {
+                timestamp_ns: 2,
+                lost: 0,
+            }),
+            poll(3),
+        ];
+        let (s, _) = run(recs, &DecodeOptions::default());
+        let lines: Vec<&str> = s.lines().collect();
+        assert_eq!(lines.len(), 4);
+        assert_eq!(
+            lines[2],
+            "#0002  +2ns  OVERFLOW  unknown number of transactions lost"
+        );
+    }
+
+    #[test]
+    fn limit_and_offset_page_through() {
+        let recs: Vec<Record> = (0..10)
+            .map(|i| Record::tx(i, 0, ChipSelect(1), &[i as u8], &[]))
+            .collect();
+        let opts = DecodeOptions {
+            limit: 4,
+            ..Default::default()
+        };
+        let (s, sum) = run(recs.clone(), &opts);
+        assert_eq!(s.lines().count(), 4);
+        assert_eq!(sum.next_offset, Some(4));
+
+        let opts = DecodeOptions {
+            limit: 4,
+            offset: 8,
+            ..Default::default()
+        };
+        let (s, sum) = run(recs, &opts);
+        assert!(s.starts_with("#0008"));
+        assert_eq!(s.lines().count(), 2);
+        assert_eq!(sum.next_offset, None);
+    }
+
+    #[test]
+    fn limit_hit_on_collapsed_run() {
+        let recs: Vec<Record> = (0..10).map(poll).collect();
+        let opts = DecodeOptions {
+            limit: 1,
+            ..Default::default()
+        };
+        let (s, sum) = run(recs, &opts);
+        assert_eq!(s.lines().count(), 1);
+        assert_eq!(sum.next_offset, Some(1));
+    }
+
+    #[test]
+    fn cs_filter_keeps_overflow() {
+        let recs = vec![
+            Record::tx(0, 0, ChipSelect(1), &[1], &[]),
+            Record::tx(1, 0, ChipSelect(2), &[2], &[]),
+            Record::Overflow(OverflowRecord {
+                timestamp_ns: 2,
+                lost: 3,
+            }),
+            Record::tx(3, 0, ChipSelect::NONE, &[3], &[]),
+        ];
+        let opts = DecodeOptions {
+            cs: Some(ChipSelect(2)),
+            ..Default::default()
+        };
+        let (s, _) = run(recs.clone(), &opts);
+        let lines: Vec<&str> = s.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].starts_with("#0001"));
+        assert!(lines[1].contains("3 transactions lost"));
+
+        let opts = DecodeOptions {
+            cs: Some(ChipSelect::NONE),
+            ..Default::default()
+        };
+        let (s, _) = run(recs, &opts);
+        assert!(s.lines().last().unwrap().starts_with("#0003  +3ns  cs-"));
+    }
+
+    #[test]
+    fn error_flushes_pending_run_then_returns() {
+        let items = vec![
+            Ok(poll(0)),
+            Ok(poll(1)),
+            Ok(poll(2)),
+            Err(CaptureError::Truncated {
+                offset: 99,
+                what: "record body",
+            }),
+        ];
+        let mut out = Vec::new();
+        let err = decode(items, &DecodeOptions::default(), &mut out).unwrap_err();
+        assert!(matches!(err, CaptureError::Truncated { offset: 99, .. }));
+        let s = String::from_utf8(out).unwrap();
+        assert_eq!(s.lines().count(), 2);
+        assert!(s.contains("x2 identical, to end of capture"));
+    }
+
+    #[test]
+    fn header_summary() {
+        let h = Header {
+            start_time_unix_ns: Some(1_795_996_800_000_000_000),
+            nominal_clock_hz: Some(16_000_000),
+            source: Some("bench\nrun".into()),
+            firmware: None,
+            pin_map: vec![
+                sp1der_proto::PinAssignment {
+                    signal: sp1der_proto::Signal::CLK,
+                    gpio: 2,
+                },
+                sp1der_proto::PinAssignment {
+                    signal: sp1der_proto::Signal(40),
+                    gpio: 9,
+                },
+            ],
+            unknown_fields: vec![],
+        };
+        assert_eq!(
+            header_line((1, 0), &h),
+            "# sp1cap 1.0  source=bench?run  fw=-  nominal=16.0MHz  start=2026-11-30T00:00:00Z  pins=CLK:2,sig40:9"
+        );
+    }
+}
