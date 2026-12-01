@@ -8,12 +8,14 @@
 //! - [`sp1cap`]: the `.sp1cap` capture file reader and writer.
 //! - [`model`]: the generic EXI transaction model.
 //! - [`decode`]: the one-line-per-transaction decoder with repeat collapsing.
+//! - [`synth`]: a deterministic synthetic capture generator for tests.
 //! - [`exi`]: EXI constants, each tied to its entry in `docs/exi-facts.md`.
 
 pub mod decode;
 pub mod exi;
 pub mod model;
 pub mod sp1cap;
+pub mod synth;
 mod text;
 
 pub use sp1der_proto as proto;
