@@ -11,7 +11,7 @@ The design depends on the facts below. Some are verified; the rest are not. Code
 | `owner-research` | Found by the maintainer while researching; source not yet recorded here. |
 | `verified` | Confirmed against primary source code, a datasheet, or our own captures. Cite it. |
 
-Citations use short labels such as [ogc-exi-select]. Each label links to a file and line at a fixed commit, listed under [Sources](#sources). "Source code" here includes matching decompilations of Nintendo's SDK and IPL: they rebuild the original binaries byte for byte, so they show what the shipped code does.
+Citations use short labels such as [ogc-exi-select]. Each label links to a file (and line where useful) at a fixed commit, listed under [Sources](#sources). "Source code" here includes matching decompilations of Nintendo's SDK and IPL. A matched unit rebuilds the original binary code byte for byte, so it shows what the shipped code does. The IPL decompilation is not complete: some of its code is still only assembly, and the rows that rely on it say so.
 
 Source code shows what software asks the EXI controller to do. It does not show electrical behaviour: signal levels, clock edges, timing, or what the controller does between transfers. Those facts stay `unverified` or `secondary` until M4 captures them.
 
@@ -27,9 +27,10 @@ Source code shows what software asks the EXI controller to do. It does not show 
 | Software selects one of six nominal clocks, named 1, 2, 4, 8, 16 and 32 MHz. | `verified` | 3-bit `CLK` field, bits 4 to 6 of the channel status register ([dolphin-exi-regs], [ogc-exi-select]). libogc names values 0 to 5 as 1 to 32 MHz ([ogc-exi-h-speed]). These are names only; the real frequencies are the next row. |
 | The fastest real clock is about 27 MHz, giving about 27 Mbit/s (about 3.4 MB/s) before protocol overhead. | `secondary` | [RetroNAS wiki: FSP](https://github.com/retronas/retronas/wiki/FSP). No source code states real frequencies; Dolphin doesn't model EXI timing. Measure in M4 with raw timing mode. |
 | An immediate transfer moves 1 to 4 bytes through one 32-bit data register. | `verified` | 2-bit `TLEN` field holds length minus 1 ([dolphin-exi-regs], [dolphin-exi-xfer]; [ogc-exi-imm]). libogc's `EXI_ImmEx` splits longer buffers into 4-byte immediate transfers, waiting for each to finish ([ogc-exi-immex]). |
-| A DMA transfer reads or writes main memory at a 32-byte-aligned address. | `verified` | libogc masks the address with `~0x1F` ([ogc-exi-dma]); Nintendo's SDK masks it with `0x3FFFFE0` ([sdk-exi-dma]). |
+| Nintendo's SDK and libogc always pass a 32-byte-aligned DMA address: they clear the low 5 bits. | `verified` | libogc masks the address with `~0x1F` ([ogc-exi-dma]); the SDK masks it with `0x3FFFFE0` ([sdk-exi-dma]). |
+| The hardware requires a 32-byte-aligned DMA address. | `unverified` | Inferred from the masking above, not shown. Dolphin stores the address unmasked ([dolphin-exi-dma-regs]), and Swiss's in-game BBA driver writes it unmasked ([swiss-bba-dma]). |
 | DMA length must be a multiple of 32 bytes. | `unverified` | Swiss's in-game BBA driver rounds DMA lengths up to 32 bytes ([swiss-bba-dma]). libogc and the SDK pass the length through unchanged. Neither proves the hardware rule. |
-| Several transfers can share one chip-select window. Software asserts CS, runs a command transfer and then data transfers, and deasserts CS. | `verified` | libogc's BBA driver: select, 2- or 4-byte command, data, deselect ([ogc-bba-xfer]). Dolphin's BBA model latches the first write after CS as the command and treats later transfers as data until CS is released ([dolphin-eth-cs], [dolphin-eth-immwrite]). |
+| Several transfers can share one chip-select window. Software asserts CS, runs a command transfer and then data transfers, and deasserts CS. | `verified` | libogc's BBA driver: select, 2- or 4-byte command, data, deselect ([ogc-bba-xfer]). Dolphin's BBA model resets its command latch when CS is asserted ([dolphin-eth-cs], called from [dolphin-exi-cs]). It then treats the first write as the command and later transfers as data, until the next chip select ([dolphin-eth-immwrite]). |
 | Gap between a command phase and the following data phase within one CS window. | **unknown** | Decides how fast a DUT must respond. Measure in M4. A prediction from source code is below, under [Predicted command-to-data gap](#predicted-command-to-data-gap). |
 
 ### Predicted command-to-data gap
@@ -53,9 +54,13 @@ The estimates assume a 486 MHz CPU and roughly 50 to 100 ns per uncached EXI reg
 | The device-ID probe asserts CS at the 1 MHz setting, writes 2 bytes of `0x00`, then reads 4 bytes as the ID, in one CS window. | `verified` | libogc `EXI_GetID` ([ogc-exi-getid]), libogc2 ([ogc2-exi-getidex]), and Nintendo's SDK `EXIGetID` ([sdk-exi-getid]) all do this. |
 | The Broadband Adapter replies `0x04020200`. | `verified` | libogc `BBA_EXI_CID` and its check in `BBA_Init` ([ogc-bba-defs], [ogc-bba-init]); Swiss `EXI_MX98730EC_ID` ([swiss-exi-ids]); Dolphin `EXI_DEVTYPE_ETHER`, returned for register 0, the ID register ([dolphin-eth-id], [dolphin-eth-immread]). |
 | Swiss also accepts these IDs on SP1 as network adapters: `0x03000000` (W5500), `0xFA050000` (ENC28J60), `0xFF800000` (W6300). | `verified` | [swiss-exi-ids], checked in [swiss-bba-exists]. |
-| Every libogc and libogc2 program probes SP1 once at startup, and caches the result. Later `EXI_GetID(0, 2)` calls return the cached ID without touching the bus. | `verified` | `__exi_init` calls `EXI_GetID(EXI_CHANNEL_0, EXI_DEVICE_2, …)` ([ogc-exi-init], [ogc2-exi-init]); system init calls `__exi_init` ([ogc-sys-init], [ogc2-sys-init]); cache check in [ogc-exi-getid]. Swiss builds against libogc2 ([swiss-makefile]), so Swiss probes SP1 when it starts. |
+| Every libogc and libogc2 program probes SP1 at startup. | `verified` | `__exi_init` calls `EXI_GetID(EXI_CHANNEL_0, EXI_DEVICE_2, …)` ([ogc-exi-init], [ogc2-exi-init]); system init calls `__exi_init` ([ogc-sys-init], [ogc2-sys-init]). Swiss builds against libogc2 ([swiss-makefile]), so Swiss probes SP1 when it starts. |
+| devkitPro libogc sends one probe (one CS window). | `verified` | One select, write, read, deselect in `EXI_GetID` ([ogc-exi-getid-xfer]). |
+| libogc2, and so Swiss, sends 2 to 4 probes back to back, each in its own CS window. It stops when two consecutive reads return the same ID, or after 4 reads. | `verified` | `EXI_GetID` loops over `EXI_GetIDEx` starting from `0xFFFFFFFF` ([ogc2-exi-getid-loop]). A DUT must return the same ID on consecutive probes. A device that reads as `0xFFFFFFFF` ends the loop after 1 probe. |
+| A non-zero SP1 ID is cached. Later `EXI_GetID(0, 2)` calls return it without touching the bus. If nothing answers, or the ID is `0x00000000`, later calls probe the bus again. | `verified` | The cache is used only when the stored ID is non-zero: libogc ([ogc-exi-getid-cache]), libogc2 ([ogc2-exi-getid-cache]), and the April 2003 SDK ([sdk-exi-getid-cache]). |
 | Games built with the April 2003 SDK EXI library probe SP1 in `EXIInit`. The September 2002 build doesn't. | `verified` | Matching SDK decompilation ([sdk-exi-init]); the probe is compiled out of the older build (`IS_MQ`). Other SDK versions are not checked. |
-| The PAL 1.0 IPL does not probe SP1 at boot. | `verified` | Its `EXIInit` has no SP1 probe ([ipl-exi-init]), and its boot stub touches only the ROM on channel 0 and the AD16 on channel 2 ([ipl-bs1]). From a matching decompilation of PAL 1.0 only. Other IPL versions are `unverified`. |
+| The PAL 1.0 IPL's `EXIInit` and its boot stub (BS1) do not probe SP1. | `verified` | Both are matched units in a decompilation of PAL 1.0 ([ipl-readme], [ipl-matched]). `EXIInit` has no SP1 probe ([ipl-exi-init]). BS1 selects only the ROM on channel 0 (CSR `0x150`: CS1, 32 MHz) and the AD16 on channel 2 ([ipl-bs1-ad16], [ipl-bs1-rom]). |
+| Nothing else in the PAL 1.0 IPL probes SP1 either. | `secondary` | The decompilation's EXI caller map lists only `__OSGetRTC`, `__OSReadROM`, `AD16*` and `CARDProbe` ([ipl-exi-callers]), and every decompiled `EXIGetID` call uses device 0. But 26 of 2039 functions are still only assembly ([ipl-progress]), so a direct SP1 access can't be ruled out. Other IPL versions are `unverified`. |
 
 ## Channels and visibility
 
@@ -110,7 +115,7 @@ From the SP1ETH KiCad board ([sp1eth-pads], [sp1eth-edge]) and the SP1-Breakout 
 - How much current SP1's 3.3 V pins can supply, which matters for DUT power budgets. SP1der's current monitor will measure what DUTs draw.
 - What EXTIN (pin 1) does. Open SP1 boards ground it as a presence signal. Which status bit it drives, if any, is not known. Check on a console in M2.
 - The real command-to-data gap and the real clock frequencies. Measure both in M4. See the prediction above.
-- Whether IPL versions other than PAL 1.0 probe SP1. The PAL 1.0 IPL doesn't, so M4 should capture the SP1 device-ID probe from Swiss (or any libogc program) at startup. Swiss probes SP1 once and caches the result, so expect one probe per program start.
+- Whether IPL versions other than PAL 1.0 probe SP1. The PAL 1.0 IPL's startup code doesn't, so M4 should capture the SP1 device-ID probe from Swiss (or any libogc program) at startup. Swiss (libogc2) sends 2 to 4 probes in a row at startup; devkitPro libogc sends one. If no device answers with a non-zero ID, later ID requests probe again.
 - Why the BBA command-register data byte sits in different places: after a 2-byte command in libogc ([ogc-bba-xfer]), but in the 4th byte of a 4-byte word in Swiss ([swiss-bba-cmd]). A BBA capture in M4 can settle it. Only BBA-emulating DUTs care.
 - SP1's side relief, keying and contact positions relative to the console's connector. Fit-test a blank board before the full order.
 
@@ -152,11 +157,23 @@ Commits used: devkitPro/libogc `d42482259d45`, extremscorner/libogc2 `da2f9460eb
 [dolphin-eth-immwrite]: https://github.com/dolphin-emu/dolphin/blob/c241bf33a3fcb8d675e05b45fca3cf0293fe373a/Source/Core/Core/HW/EXI/EXI_DeviceEthernet.cpp#L129-L156
 [dolphin-eth-immread]: https://github.com/dolphin-emu/dolphin/blob/c241bf33a3fcb8d675e05b45fca3cf0293fe373a/Source/Core/Core/HW/EXI/EXI_DeviceEthernet.cpp#L190-L200
 [dolphin-eth-id]: https://github.com/dolphin-emu/dolphin/blob/c241bf33a3fcb8d675e05b45fca3cf0293fe373a/Source/Core/Core/HW/EXI/EXI_DeviceEthernet.h#L178-L181
+[ogc-exi-getid-cache]: https://github.com/devkitPro/libogc/blob/d42482259d452f9e0743224fa4776bd6a24d4d5e/libogc/exi.c#L689-L693
+[ogc-exi-getid-xfer]: https://github.com/devkitPro/libogc/blob/d42482259d452f9e0743224fa4776bd6a24d4d5e/libogc/exi.c#L721-L730
+[ogc2-exi-getid-cache]: https://github.com/extremscorner/libogc2/blob/da2f9460ebde66141ae2885b9bd18606b035955b/libogc/exi.c#L704-L708
+[ogc2-exi-getid-loop]: https://github.com/extremscorner/libogc2/blob/da2f9460ebde66141ae2885b9bd18606b035955b/libogc/exi.c#L739-L749
+[sdk-exi-getid-cache]: https://github.com/zeldaret/oot-gc/blob/6e449e1748a02c12b4cb218453c529175b85364a/src/dolphin/exi/EXIBios.c#L630-L637
+[dolphin-exi-cs]: https://github.com/dolphin-emu/dolphin/blob/c241bf33a3fcb8d675e05b45fca3cf0293fe373a/Source/Core/Core/HW/EXI/EXI_Channel.cpp#L89-L92
+[dolphin-exi-dma-regs]: https://github.com/dolphin-emu/dolphin/blob/c241bf33a3fcb8d675e05b45fca3cf0293fe373a/Source/Core/Core/HW/EXI/EXI_Channel.cpp#L98-L101
 [sdk-exi-dma]: https://github.com/zeldaret/oot-gc/blob/6e449e1748a02c12b4cb218453c529175b85364a/src/dolphin/exi/EXIBios.c#L164-L166
 [sdk-exi-init]: https://github.com/zeldaret/oot-gc/blob/6e449e1748a02c12b4cb218453c529175b85364a/src/dolphin/exi/EXIBios.c#L501-L545
 [sdk-exi-getid]: https://github.com/zeldaret/oot-gc/blob/6e449e1748a02c12b4cb218453c529175b85364a/src/dolphin/exi/EXIBios.c#L623-L670
 [ipl-exi-init]: https://github.com/Bubbagum88/GameCoob-Bios/blob/2ae5914a1acba59633b6291f1d00b82e5c422689/decomp/src/dolphin/os/OSExi.c#L463-L484
-[ipl-bs1]: https://github.com/Bubbagum88/GameCoob-Bios/blob/2ae5914a1acba59633b6291f1d00b82e5c422689/decomp/src/bs1/bs1.s#L10-L22
+[ipl-bs1-ad16]: https://github.com/Bubbagum88/GameCoob-Bios/blob/2ae5914a1acba59633b6291f1d00b82e5c422689/decomp/src/bs1/bs1.s#L191-L266
+[ipl-bs1-rom]: https://github.com/Bubbagum88/GameCoob-Bios/blob/2ae5914a1acba59633b6291f1d00b82e5c422689/decomp/src/bs1/bs1.s#L459-L525
+[ipl-readme]: https://github.com/Bubbagum88/GameCoob-Bios/blob/2ae5914a1acba59633b6291f1d00b82e5c422689/decomp/README.md
+[ipl-matched]: https://github.com/Bubbagum88/GameCoob-Bios/blob/2ae5914a1acba59633b6291f1d00b82e5c422689/decomp/docs/sdk_libs.md#L39-L60
+[ipl-exi-callers]: https://github.com/Bubbagum88/GameCoob-Bios/blob/2ae5914a1acba59633b6291f1d00b82e5c422689/decomp/docs/sdk_libs.md#L92-L93
+[ipl-progress]: https://github.com/Bubbagum88/GameCoob-Bios/blob/2ae5914a1acba59633b6291f1d00b82e5c422689/decomp/progress/history.csv
 [sp1eth-readme]: https://github.com/silverstee1/SP1ETH/blob/8e2eb3a2a6553af56c73777f9a911655087d366f/README.md
 [sp1eth-stackup]: https://github.com/silverstee1/SP1ETH/blob/8e2eb3a2a6553af56c73777f9a911655087d366f/Kicad/ConnSP1.kicad_pcb#L4
 [sp1eth-pads]: https://github.com/silverstee1/SP1ETH/blob/8e2eb3a2a6553af56c73777f9a911655087d366f/Kicad/ConnSP1.kicad_pcb#L173-L213

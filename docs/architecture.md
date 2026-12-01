@@ -13,7 +13,7 @@ The board plugs into SP1 with no console modification. A single USB-C cable runs
 
 ### Board blocks
 
-- **SP1 edge connector and outline.** Board thickness, key, gold fingers and bevel come from open SP1 board designs (ETH2GC and SD2SP2 are SP2 boards; see [exi-facts.md](exi-facts.md#edge-connector-geometry)), then get checked on a real console. The board may extend out of the back of the console so the modules sit outside the bay.
+- **SP1 edge connector and outline.** Board thickness, outline, gold fingers and orientation marking come from open SP1 board designs (see [exi-facts.md](exi-facts.md#edge-connector-geometry)), then get checked on a real console. The open designs have no keying notch and give no bevel data. The board may extend out of the back of the console so the modules sit outside the bay.
 - **Analyzer.** A castellated RP2350 module with USB-C, soldered down. It is powered from USB only, so it runs while the console is off, can capture from the moment the console powers on, and never loads the console's 3.3 V rail. A bare RP2350 is a possible v2.
 - **Tap buffer.** A 74LVC244A with power-off isolation (Ioff), powered from the analyzer's 3.3 V. Series resistors (about 33 to 100 Ω, tuned on the bench) sit next to the edge connector to keep stubs short.
   - **Channels:** CLK, DO, DI, CS, INT, EXTIN, plus two spares.
@@ -138,7 +138,7 @@ M0 and M1 need no console. M2 can run alongside them.
 | M1 | Rust firmware (`sp1der-fw`) on a bare Pico 2: protocol capture plus self-test generator, looped back with jumpers | Bit-exact captures at every nominal speed from 1 to 32 MHz, repeated runs, zero unreported loss |
 | M2 | Console prep: confirm the model; get Swiss booting with the SD Gecko in slot A; check continuity between SP1 and slot A's CLK, DO and DI | Shared channel 0 lines confirmed |
 | M3 | SP1der board v1: design, order, assemble | Self-test passes on the board. The analyzer flashes a DUT and reads its logs over one cable. The current monitor reads a known resistor load to within a few percent. A Pico wired through the generic DUT port also flashes and runs. |
-| M4 | First real captures, with no DUT fitted | A device-ID probe of SP1 is captured (from Swiss, if the IPL doesn't probe SP1; see [exi-facts.md](exi-facts.md#open-questions)), and the real EXI clock is measured. Boot ROM and SD Gecko (slot A) reads are captured, and the SD reads match a known file. |
+| M4 | First real captures, with no DUT fitted | A device-ID probe of SP1 is captured from Swiss at startup (the PAL 1.0 IPL's startup code doesn't probe SP1; Swiss, built on libogc2, sends 2 to 4 probes; see [exi-facts.md](exi-facts.md#device-id-probe-and-bba-detection)), and the real EXI clock is measured. Boot ROM and SD Gecko (slot A) reads are captured, and the SD reads match a known file. |
 | M5 | Agent loop and release: MCP server, a Claude Code skill, and `AGENTS.md` updated with MCP and hardware-in-the-loop usage | Claude Code runs flash DUT, arm, operator prompt, wait, decode and compare, with no help beyond the power switch. Tag v0.1. |
 | M5b | Browser GUI | With only Chrome, a live capture of the SP1 device-ID probe is visible, and Firefox opens the saved file |
 | M6 | Enclosure and repeatable assembly, after M3 confirms the board outline | Every assembled unit passes `factory-test`, and the printed enclosure fits a console without sanding |
