@@ -8,7 +8,7 @@ SP1der is an open-source dev board that plugs into the GameCube's **Serial Port 
 
 ## What it does
 
-- **Captures EXI traffic with bit accuracy.** An RP2350 samples on the console's own EXI clock using PIO, at every nominal EXI speed (1 to 32 MHz). From SP1 it sees all of EXI channel 0: memory card slot A, the boot ROM, and SP1 itself.
+- **Is designed to capture EXI traffic with bit accuracy.** An RP2350 samples on the console's own EXI clock using PIO, aiming at every EXI speed up to the top nominal 32 MHz. From SP1 it is expected to see all of EXI channel 0: memory card slot A, the boot ROM, and SP1 itself. Both are design goals that are not yet proven; see [EXI facts](docs/exi-facts.md).
 - **Is driven by agents.** A single `sp1der` binary is both a CLI and an MCP server. Claude Code, OpenCode, or any MCP client can arm a capture, ask the human to power on the console, wait, decode, and compare against a reference.
 - **Has a GUI for everyone else.** A static web page shows live captures over WebUSB in Chrome or Edge, and opens saved `.sp1cap` files in any modern browser.
 - **Hosts a device under test.** A socket for a Pico 2 W, plus a generic DUT port for any other 3.3 V board, sits on the same SP1 lines. The analyzer doubles as the DUT's debug probe (SWD flashing via probe-rs, plus a UART bridge) and measures its supply current, all over one USB-C cable.
@@ -44,7 +44,7 @@ flowchart LR
 ## License
 
 - **Code:** MIT. See [LICENSE](LICENSE).
-- **Hardware design files:** CERN-OHL-S-2.0 is planned. The license text is added alongside the first KiCad files.
+- **Hardware and enclosure design files** (`hardware/`, `enclosure/`): CERN-OHL-S-2.0 is planned. The license text is added alongside the first design files; until then, nothing in this repo is under it.
 
 ## Disclaimer
 

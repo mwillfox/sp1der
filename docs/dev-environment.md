@@ -34,6 +34,7 @@ rustup target add thumbv8m.main-none-eabihf   # RP2350 firmware (Arm cores)
 rustup target add wasm32-unknown-unknown      # sp1der-core in the browser
 
 # probe-rs: flashing, debugging and RTT/defmt logs over the debug probe
+# (on Arch, building it needs: sudo pacman -S --needed pkgconf systemd-libs)
 cargo install probe-rs-tools --locked
 ```
 
@@ -51,8 +52,14 @@ WSL2 can't see USB devices by default. Use [usbipd-win](https://github.com/dorss
 ```powershell
 winget install --exact dorssel.usbipd-win
 usbipd list                      # find the BUSID of each Pico / probe
-usbipd bind --busid <BUSID>      # once per device; needs admin
+usbipd bind --busid <BUSID>      # once per device *per USB mode*; needs admin
 ```
+
+A Pico enumerates as a different USB device in BOOTSEL mode (`2e8a:000f` on an RP2350) than when running firmware. A bind made in one mode doesn't cover the other. Either:
+- bind again while the board is in BOOTSEL, or
+- add an auto-bind policy for the BOOTSEL ID: `usbipd policy add --effect Allow --operation AutoBind --hardware-id 2e8a:000f`.
+
+This setup still needs to be verified on the maintainer's machine; update this section with what actually works.
 
 **Each session** (a normal Windows terminal; leave it running):
 
@@ -60,7 +67,7 @@ usbipd bind --busid <BUSID>      # once per device; needs admin
 usbipd attach --wsl --busid <BUSID> --auto-attach
 ```
 
-`--auto-attach` re-attaches the device whenever it re-enumerates, for example after a reset, after entering BOOTSEL, or after flashing. Without it, the board drops out of WSL every time and an agent loop stalls.
+`--auto-attach` re-attaches the device whenever it re-enumerates, for example after a reset, after entering BOOTSEL, or after flashing. This only works if each USB mode has been bound, as described above. Without it, the board drops out of WSL every time and an agent loop stalls.
 
 **Inside WSL**, enable systemd so udev runs. Add this to `/etc/wsl.conf`, then run `wsl --shutdown` from Windows:
 
@@ -93,6 +100,7 @@ sudo udevadm control --reload && sudo udevadm trigger
 
 - **Slot A for captures.** Put the SD Gecko (or any device you want to capture) in **slot A**. SP1der can't see slot B or SP2.
 - **When Swiss is needed.** It's needed for SD Gecko captures and homebrew test programs. Boot ROM and plain memory card traffic can be captured without it.
-- **Booting Swiss without soldering:**
-  - **Game-save exploit** (recommended for now): a supported retail game plus a memory card holding the exploit save. Put that card in slot B so slot A stays free for the SD Gecko. See the [GC-Forever homebrew guide](https://www.gc-forever.com/wiki/index.php?title=Booting_Homebrew) for supported games and regions.
-  - **Later:** the maintainer plans a permanent PicoBoot install when BBA development needs it.
+- **Booting Swiss without soldering:** use a game-save exploit (recommended for now).
+  - **What you need:** a supported retail game, plus a memory card holding both the exploit save and Swiss as a `.gci` file. See the [GC-Forever homebrew guide](https://www.gc-forever.com/wiki/index.php?title=Booting_Homebrew) for supported games, regions, and how to get the files onto the card.
+  - **Card slot (unverified):** ideally the exploit card goes in slot B, so slot A stays free for the SD Gecko. Whether a given game loads its save from slot B is unverified and varies by game, so check your game first.
+- **Booting Swiss with a modchip (later):** the maintainer plans a permanent PicoBoot install (this one requires soldering) when BBA development needs it.

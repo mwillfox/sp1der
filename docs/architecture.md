@@ -20,11 +20,11 @@ The board plugs into SP1 in place of a BBA, with no console modification. A sing
 - **DUT socket.** A 2x20 socket for a Pico 2 W, wired directly to SP1's CLK, DO, DI, CS and INT. A jumper selects whether the DUT is powered from the console's 3.3 V or from the analyzer side.
 - **Generic DUT port.** A 2x10 2.54 mm header on the same nets, for any other 3.3 V board.
   - **Pins:** CLK, DO, DI, CS, INT; DUT 3.3 V (×2, through the current monitor); SWDIO, SWCLK, UART TX/RX, RESET, BOOT; 2 reserved; 5 GND, one next to CLK.
-  - **Reserved pins:** unconnected in v1, so v1.1 can route them for JTAG without changing the pinout.
+  - **Reserved pins:** unconnected in v1. In v1.1 they become JTAG's TDI and TDO, while SWCLK and SWDIO double as TCK and TMS, so the pinout doesn't change.
   - **Usage:** use the socket or the port, never both.
 - **Debug probe.** The DUT's SWD and UART go to the analyzer, which exposes CMSIS-DAP and a UART bridge over the same USB-C cable.
 - **DUT power monitor.** The DUT's supply runs through a shunt read by an INA219-class monitor at about 1 to 2 kHz. Readings are timestamped into the capture stream, so current lines up with EXI traffic. The monitor averages out short spikes, so its peaks are lower bounds; test points across the shunt allow a scope.
-- **Self-test header.** Jumpers link spare generator GPIOs to the buffer inputs. Never fit them while the board is in a console.
+- **Self-test header.** Jumpers link spare generator GPIOs to the buffer inputs, with series resistors as in the bench setup. Never fit them while the board is in a console, or while a DUT is fitted and not held in reset, because the DUT drives DI and INT on the same nets.
 - **Test points** on every buffered signal, plus ground.
 
 Rough parts cost is $30 to $35 per board, before the DUT. Verify at layout time.
@@ -34,13 +34,13 @@ Rough parts cost is $30 to $35 per board, before the DUT. Verify at layout time.
 - the Hi-Speed Port (not on the EXI bus);
 - a memory-card-slot passthrough board (no source for the receptacle).
 
-**Planned for v1.1:** route the DUT port's 2 reserved pins for 4-wire JTAG, to flash and debug ESP32 and FPGA DUTs.
+**Planned for v1.1:** 4-wire JTAG on the DUT port (SWCLK/TCK, SWDIO/TMS, and the 2 reserved pins as TDI/TDO), to flash and debug ESP32 and FPGA DUTs.
 
 ## Firmware: `sp1der-fw`
 
 Rust on embassy-rp, with PIO programs written using the `pio` crate. The wire format comes from `sp1der-proto`, the same crate the host uses. If the Rust bench milestone (M1) fails, C with the Pico SDK is the fallback.
 
-The core idea is **capturing in step with the EXI clock** instead of oversampling it. A PIO state machine waits for each active CLK edge and shifts in the data lines. That makes 32 MHz traffic bit-exact without needing a very high sample rate.
+The core idea is **capturing in step with the EXI clock** instead of oversampling it. A PIO state machine waits for each active CLK edge and shifts in the data lines. The goal is bit-exact capture of 32 MHz traffic without a very high sample rate. Whether the RP2350 has enough timing margin at 32 MHz is an open question that M1 settles.
 
 | Mode | How it samples | For | Limits |
 | --- | --- | --- | --- |
@@ -52,7 +52,7 @@ The core idea is **capturing in step with the EXI clock** instead of oversamplin
 - **Sampling edge.** Which clock edge to sample on, and whether input-synchronizer bypass or overclocking is needed at 32 MHz, gets settled by the self-test (M1).
 - **Framing.**
   - Each window with SP1's CS low is one transaction.
-  - Slot A and boot ROM traffic is framed by gaps in the clock instead, because their chip selects don't reach SP1. SP1's CS being high tells it apart.
+  - Slot A and boot ROM traffic is expected to be visible on the shared lines, but their chip selects are expected not to reach SP1 (both `owner-research` in [exi-facts.md](exi-facts.md#channels-and-visibility), confirmed in M2). If so, that traffic is framed by gaps in the clock instead, and SP1's CS being high tells it apart.
 - **Triggers.**
   - **Types:** CS falling edge; a byte pattern in the first N bytes; an INT edge; or immediately.
   - **Timeout:** every arm has one.
@@ -62,7 +62,7 @@ The core idea is **capturing in step with the EXI clock** instead of oversamplin
 - **USB interfaces.** A vendor-bulk capture interface (with WebUSB and Microsoft OS 2.0 descriptors, so Windows needs no driver), CMSIS-DAP v2, and a CDC UART bridge.
 - **Self-test.**
   - **What it is:** spare PIO state machines act as a fake EXI master and device, at each nominal speed. The host checks that the capture is bit-exact.
-  - **Safety:** the firmware refuses to run the generator if it sees EXI clock activity.
+  - **Safety:** the firmware refuses to run the generator if it sees EXI clock activity. Running it is also only safe with no DUT fitted, or with the DUT held in reset.
 
 ## Host software: one Rust workspace
 
@@ -138,19 +138,20 @@ M0 and M1 need no console. M2 can run alongside them.
 | M1 | Rust firmware (`sp1der-fw`) on a bare Pico 2: protocol capture plus self-test generator, looped back with jumpers | Bit-exact captures at every nominal speed from 1 to 32 MHz, repeated runs, zero unreported loss |
 | M2 | Console prep: confirm the model; get Swiss booting with the SD Gecko in slot A; check continuity between SP1 and slot A's CLK, DO and DI | Shared channel 0 lines confirmed |
 | M3 | SP1der board v1: design, order, assemble | Self-test passes on the board. The analyzer flashes a DUT and reads its logs over one cable. The current monitor reads a known resistor load to within a few percent. A Pico wired through the generic DUT port also flashes and runs. |
-| M4 | First real captures, with no DUT fitted | The console's SP1 device-ID probe is captured and the real EXI clock is measured. Boot ROM and SD Gecko (slot A) reads are captured, and the SD reads match a known file. |
-| M5 | Agent loop and release: MCP server, `AGENTS.md`, Claude Code skill | Claude Code runs flash DUT, arm, operator prompt, wait, decode and compare, with no help beyond the power switch. Tag v0.1. |
-| M5b | Browser GUI | With only Chrome, a live capture of the boot ROM probe is visible, and Firefox opens the saved file |
+| M4 | First real captures, with no DUT fitted | A device-ID probe of SP1 is captured (from Swiss, if the IPL doesn't probe SP1; see [exi-facts.md](exi-facts.md#open-questions)), and the real EXI clock is measured. Boot ROM and SD Gecko (slot A) reads are captured, and the SD reads match a known file. |
+| M5 | Agent loop and release: MCP server, a Claude Code skill, and `AGENTS.md` updated with MCP and hardware-in-the-loop usage | Claude Code runs flash DUT, arm, operator prompt, wait, decode and compare, with no help beyond the power switch. Tag v0.1. |
+| M5b | Browser GUI | With only Chrome, a live capture of the SP1 device-ID probe is visible, and Firefox opens the saved file |
 | M6 | Enclosure and first batch (about 10 units), after M3 confirms the board outline | Every unit passes `factory-test`, and the printed enclosure fits a console without sanding |
 
 ## Risks and open questions
 
 - **Sampling at 32 MHz.** PIO input latency may leave too little margin. Fallbacks: input-synchronizer bypass, overclocking, or splitting DO and DI across state machines. M1 answers this.
 - **Rust firmware maturity.**
-  - embassy-rp has an open issue where the executor stalls when several PIO instances are initialized ([embassy#6015](https://github.com/embassy-rs/embassy/issues/6015)).
-  - There's no ready-made Rust equivalent of Raspberry Pi's debugprobe: CMSIS-DAP command handling and SWD have to be written or adapted.
-  - The APIs are pre-1.0.
-  - M1 is the checkpoint, and C is the fallback.
+  - **Executor stall:** [embassy#6015](https://github.com/embassy-rs/embassy/issues/6015) (several `Pio` instances combined with `main` returning) reproduces on the embassy-rp 0.10 release and is reported fixed on git main. Keep `main` alive, and pin a release that includes the fix.
+  - **Debug probe:** there's no drop-in Rust debugprobe firmware. Build CMSIS-DAP and SWD on [probe-rs/dap-rs](https://github.com/probe-rs/dap-rs) together with embassy-usb's CMSIS-DAP v2 class.
+  - **Stability:** the APIs are pre-1.0.
+  - **Fallback:** M1 is the checkpoint, and C is the fallback.
+- **Mixed-target workspace.** `sp1der-fw` targets `thumbv8m.main-none-eabihf`, while the host crates target native and WASM. A bare `cargo build` or `cargo clippy` at the workspace root will mix targets. M0 must settle this, using `default-members`, per-crate target configuration, or a separate firmware workspace.
 - **SP1 pinout and mechanics.** Published pin tables disagree on numbering. Copy the geometry from the ETH2GC and SD2SP2 board files, continuity-check it, and fit-test a blank board before the full order.
 - **Probe loading and back-powering.** Short stubs, the Ioff buffer, series resistors, and the DUT power jumper protect against this. Check that Swiss still boots and reads SD with the board fitted.
 - **Burst rate versus USB.** Long DMA bursts can exceed about 1 MB/s. Fallbacks: on-device compaction, narrower triggers, or a module with PSRAM.

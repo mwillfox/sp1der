@@ -31,14 +31,14 @@ All SP1der code, firmware and host, lives in one Cargo workspace.
 | `crates/sp1der` | One binary: the CLI, plus `sp1der mcp` (an MCP server over stdio, using `rmcp`) | USB access through `nusb` |
 | `crates/sp1der-web` | Browser GUI (WebUSB live view plus an offline `.sp1cap` viewer) | `sp1der-core` compiled to WASM, served as a static site |
 | `hardware/` | KiCad project for the SP1der board | CERN-OHL-S-2.0 (license file added with the first hardware files) |
-| `enclosure/` | Parametric enclosure source plus STL/STEP exports | Started only after the board outline is verified (M3) |
+| `enclosure/` | Parametric enclosure source plus STL/STEP exports | CERN-OHL-S-2.0, like `hardware/`. Started only after the board outline is verified (M3). |
 | `docs/` | Project documentation | |
 
 Paths are planned and may change when M0 creates them. Update this table when they do.
 
 ## Hard rules
 
-1. **The analyzer never drives a console-facing line.** Capture inputs stay inputs. The self-test generator must refuse to start if it sees EXI clock activity, and must never be enabled while the board is in a console.
+1. **The analyzer never drives a console-facing line.** Capture inputs stay inputs. The self-test generator must refuse to start if it sees EXI clock activity. It must never be enabled while the board is in a console, or while a DUT is fitted and not held in reset, because the DUT drives the same nets.
 2. **One definition of the wire format.** Every byte that crosses USB is defined in `sp1der-proto` and nowhere else. The firmware and the host must never keep their own copies.
 3. **No assumptions about the DUT.** SP1der must work for DUT firmware written in C or Rust, and for non-RP2350 DUTs on the generic DUT port. Flashing (via probe-rs), logs, and power measurement must stay generic.
 4. **EXI facts are hypotheses until verified.** [docs/exi-facts.md](docs/exi-facts.md) marks each one. When you confirm or refute a fact from source code, datasheets, or captures, update that file with the source in the same PR. Never write code that silently depends on an unverified fact. Reference it and keep it easy to change.
@@ -51,16 +51,37 @@ Paths are planned and may change when M0 creates them. Update this table when th
 This workflow is required for all changes.
 
 1. **Issues first.** Every change starts from a GitHub Issue. One issue is one unit of work a human can easily understand: a single feature or a single bug fix. Don't split work so finely that it clutters the tracker; for example, CRUD for one resource is one issue.
-2. **Labels.** Give every issue one `type: …` label, at least one `area: …` label when code is involved, and a `milestone: mN` label when it belongs to one. While an agent is working on it, add `agent: in-progress`. When its PR is open and in review, switch that to `agent: review`.
+2. **Labels.** Give every issue one `type: …` label, at least one `area: …` label when code or design files are involved, and a `milestone: mN` label when it belongs to one. Use the mapping table below. While an agent is working on it, add `agent: in-progress`. When its PR is open and in review, switch that to `agent: review`.
 3. **Branches.** Work on a branch named `<type>/<issue#>-<short-slug>`, for example `feat/3-capture-file-format`. Use one branch per issue, and never commit to `main` directly.
-4. **Conventional commits.** Every commit is `type(scope): subject` ([Conventional Commits](https://www.conventionalcommits.org/)). The types match the `type:` labels: `feat`, `fix`, `docs`, `chore`, `test`, `ci`, plus `refactor`, `perf`, and `build` when they fit. Scopes are the areas: `firmware`, `proto`, `core`, `cli`, `mcp`, `web`, `hardware`, `enclosure`, `docs`, `ci`.
+4. **Conventional commits.** Every commit is `type(scope): subject` ([Conventional Commits](https://www.conventionalcommits.org/)). See the mapping table below for which types and scopes to use, and which labels they correspond to.
 5. **One PR per issue.** Open it when the work is ready for review. The **PR title must itself be a conventional commit**, because it becomes the squash-merge commit subject on `main`. The PR body becomes the commit body, so start it with `Closes #N`.
 6. **One review round, no more.** After opening the PR, run exactly one review, fix, and verify cycle (see `CLAUDE.md` for how Claude Code does it). Don't start a second review round: reviewers always find something new.
 7. **The maintainer merges.** Agents never merge PRs. The maintainer squash-merges to `main`.
 
+### Commit types, scopes, and labels
+
+| Commit type | Issue label |
+| --- | --- |
+| `feat`, `fix`, `docs`, `chore`, `test`, `ci` | The matching `type: …` label |
+| `refactor`, `perf` | `type: chore` |
+| `build` | `type: ci` |
+
+| Commit scope | Issue label |
+| --- | --- |
+| `firmware` | `area: firmware` |
+| `proto` | `area: core`, plus `area: firmware` when the firmware side changes too |
+| `core` | `area: core` |
+| `cli`, `mcp` | `area: cli-mcp` |
+| `web` | `area: web` |
+| `hardware` | `area: hardware` |
+| `enclosure` | `area: enclosure` |
+| `docs`, `ci` | No area label needed |
+
+Milestone labels are `milestone: m0` to `milestone: m6`. M5b (browser GUI) issues use `milestone: m5`.
+
 ## Conventions
 
-- Rust stable, `cargo fmt`, and `cargo clippy` with no warnings once the workspace exists. Pin pre-1.0 embedded crates (embassy, rp235x-hal) to exact versions.
+- Rust stable, `cargo fmt`, and `cargo clippy` with no warnings once the workspace exists. Pin pre-1.0 embedded crates (`embassy-rp`, `embassy-executor`, `embassy-usb`) to exact versions.
 - Keep `sp1der-core` free of OS dependencies so it builds for WASM.
 - Tests that need hardware are marked and skipped by default. Everything else runs in CI against committed sample captures.
 - Prose in docs: short sentences, concrete numbers with units, and sources linked beside any external fact.

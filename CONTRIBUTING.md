@@ -9,6 +9,7 @@ Thanks for your interest. SP1der is developed by a human maintainer working with
 3. **Conventional commits.** Format: `type(scope): subject`.
    - **Types:** `feat`, `fix`, `docs`, `chore`, `test`, `ci`, `refactor`, `perf`, `build`.
    - **Scopes:** `firmware`, `proto`, `core`, `cli`, `mcp`, `web`, `hardware`, `enclosure`, `docs`, `ci`.
+   - **Mapping to labels:** see the table in [AGENTS.md](AGENTS.md#commit-types-scopes-and-labels).
 4. **One PR per issue.**
    - **Title:** must be a conventional commit (for example `feat(core): add .sp1cap reader and writer`), because it becomes the commit message on `main`.
    - **Body:** start with `Closes #N`.
@@ -19,9 +20,9 @@ Thanks for your interest. SP1der is developed by a human maintainer working with
 
 | Group | Labels |
 | --- | --- |
-| Type (one per issue) | `type: feat`, `type: fix`, `type: docs`, `type: chore`, `type: test`, `type: ci` |
-| Area | `area: firmware`, `area: core`, `area: cli-mcp`, `area: web`, `area: hardware`, `area: enclosure` |
-| Milestone | `milestone: m0` to `milestone: m6` (see [docs/architecture.md](docs/architecture.md#milestones)) |
+| Type (one per issue) | `type: feat`, `type: fix`, `type: docs`, `type: chore`, `type: test`, `type: ci`. Refactor and perf work uses `type: chore`; build work uses `type: ci`. |
+| Area | `area: firmware`, `area: core`, `area: cli-mcp`, `area: web`, `area: hardware`, `area: enclosure`. Protocol (`proto`) work uses `area: core`. |
+| Milestone | `milestone: m0` to `milestone: m6` (see [docs/architecture.md](docs/architecture.md#milestones)). M5b issues use `milestone: m5`. |
 | Agent status | `agent: in-progress`, `agent: review` |
 
 ## Hardware safety
