@@ -20,7 +20,7 @@ The design depends on the facts below. Most are not verified yet. Code must not 
 | Software selects a nominal 1, 2, 4, 8, 16 or 32 MHz clock. | `unverified` | Check against the libogc EXI speed constants. |
 | The fastest real clock is about 27 MHz, giving about 27 Mbit/s (about 3.4 MB/s) before protocol overhead. | `secondary` | [RetroNAS wiki: FSP](https://github.com/retronas/retronas/wiki/FSP). Measure in M4 with raw timing mode. |
 | Transfers are immediate (up to 4 bytes) or DMA (32-byte multiples), inside a CS-low window. | `unverified` | Check against libogc and Dolphin's EXI implementations. |
-| Gap between a command phase and the following data phase within one CS window. | **unknown** | Decides how fast a DUT must respond. Measure in M4 from the console's SP1 device-ID probe, and predict it first from how libogc issues the transfers. |
+| Gap between a command phase and the following data phase within one CS window. | **unknown** | Decides how fast a DUT must respond. Measure in M4 from an SP1 device-ID probe (by the IPL, or by Swiss if the IPL doesn't probe SP1). Predict it first from how libogc issues the transfers. |
 
 ## Channels and visibility
 

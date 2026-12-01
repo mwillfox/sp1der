@@ -67,7 +67,7 @@ This setup still needs to be verified on the maintainer's machine; update this s
 usbipd attach --wsl --busid <BUSID> --auto-attach
 ```
 
-`--auto-attach` re-attaches the device whenever it re-enumerates, for example after a reset, after entering BOOTSEL, or after flashing. This only works if each USB mode has been bound, as described above. Without it, the board drops out of WSL every time and an agent loop stalls.
+`--auto-attach` re-attaches the device whenever it re-enumerates, for example after a reset, after entering BOOTSEL, or after flashing. This only works if each USB mode has been bound, as described above. Without `--auto-attach`, the board drops out of WSL every time and an agent loop stalls.
 
 **Inside WSL**, enable systemd so udev runs. Add this to `/etc/wsl.conf`, then run `wsl --shutdown` from Windows:
 
