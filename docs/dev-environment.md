@@ -59,7 +59,7 @@ A Pico enumerates as a different USB device in BOOTSEL mode (`2e8a:000f` on an R
 - bind again while the board is in BOOTSEL, or
 - add an auto-bind policy for the BOOTSEL ID: `usbipd policy add --effect Allow --operation AutoBind --hardware-id 2e8a:000f`.
 
-This setup still needs to be verified on the maintainer's machine; update this section with what actually works.
+This setup hasn't been verified end to end yet. Update this section with what actually works.
 
 **Each session** (a normal Windows terminal; leave it running):
 
@@ -94,7 +94,7 @@ sudo udevadm control --reload && sudo udevadm trigger
 - **Keep the repo in the WSL filesystem** (`~/...`), not under `/mnt/c`. Builds across the Windows boundary are much slower.
 - **One side at a time.** A USB device is attached to either Windows or WSL, never both. To use the browser GUI (WebUSB in Windows Chrome), first run `usbipd detach --busid <BUSID>`.
 - **Prefer probe-rs or picotool over drag-and-drop.** Mounting the BOOTSEL USB drive inside WSL depends on kernel drivers; probe-rs and picotool talk to the device directly.
-- **Fallback:** WSL can run Windows executables directly. Once `sp1der` has Windows builds, `sp1der.exe` (including `sp1der.exe mcp`) can be called from WSL and use the board through Windows' own USB stack, with no usbipd at all. This is also how most buyers will run it.
+- **Fallback:** WSL can run Windows executables directly. Once `sp1der` has Windows builds, `sp1der.exe` (including `sp1der.exe mcp`) can be called from WSL and use the board through Windows' own USB stack, with no usbipd at all. This is also how most Windows users will run it.
 
 ## Console prep (M2 and later)
 
@@ -103,4 +103,4 @@ sudo udevadm control --reload && sudo udevadm trigger
 - **Booting Swiss without soldering:** use a game-save exploit (recommended for now).
   - **What you need:** a supported retail game, plus a memory card holding both the exploit save and Swiss as a `.gci` file. See the [GC-Forever homebrew guide](https://www.gc-forever.com/wiki/index.php?title=Booting_Homebrew) for supported games, regions, and how to get the files onto the card.
   - **Card slot (unverified):** ideally the exploit card goes in slot B, so slot A stays free for the SD Gecko. Whether a given game loads its save from slot B is unverified and varies by game, so check your game first.
-- **Booting Swiss with a modchip (later):** the maintainer plans a permanent PicoBoot install (this one requires soldering) when BBA development needs it.
+- **Booting Swiss with a modchip:** a permanent PicoBoot install also works, but requires soldering inside the console.

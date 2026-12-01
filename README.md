@@ -2,7 +2,10 @@
 
 An agentic Nintendo GameCube SP1 development harness.
 
-SP1der is an open-source dev board that plugs into the GameCube's **Serial Port 1** (SP1), where the Broadband Adapter goes. It watches the console's EXI bus and lets a coding agent, or a person in a browser, capture and decode what's happening, with nothing inside the console opened or soldered.
+SP1der is an open-source, agentic development toolkit for the GameCube's **Serial Port 1** (SP1). It plugs into SP1 with no console modifications, and is built for two jobs:
+
+- **Logic analysis of anything on EXI channel 0** (memory card slot A, the boot ROM, and SP1 itself), driven by a coding agent, the command line, or a browser.
+- **Developing new SP1 devices.** It has a socket for your board under test, plus built-in flashing, debug logs, and power measurement.
 
 > **Status:** planning complete; no code or hardware yet. The first milestone (M0, a tooling skeleton) is next. See [docs/architecture.md](docs/architecture.md#milestones).
 

@@ -9,7 +9,7 @@ Facts about the EXI bus that this design depends on are tracked separately, with
 
 ## Hardware: the SP1der dev board
 
-The board plugs into SP1 in place of a BBA, with no console modification. A single USB-C cable runs from where the BBA's Ethernet jack was to the host. It carries captures, DUT flashing and debugging, and DUT logs.
+The board plugs into SP1 with no console modification. A single USB-C cable runs from the back of the console to the host. It carries captures, DUT flashing and debugging, and DUT logs.
 
 ### Board blocks
 
@@ -84,7 +84,7 @@ sp1der capture --trigger cs2 --timeout 30s --max-tx 500 -o boot.sp1cap
 sp1der decode boot.sp1cap --cs 2 --limit 50   # one line per transaction
 sp1der timing --trigger cs2 --ms 2            # raw mode: real clock, CS setup, INT latency
 sp1der diff boot.sp1cap expected.txt          # compare against a reference trace
-sp1der factory-test --serial 0007             # per-unit test for small batches
+sp1der factory-test --serial 0007             # per-unit test after assembly
 sp1der mcp                                    # run as an MCP server over stdio
 ```
 
@@ -101,7 +101,7 @@ Example decoded output (an illustrative format, not real data):
 - **Capture file (`.sp1cap`).** A versioned header (pin map, speeds, firmware version), then binary transaction records. It can be exported to VCD/sigrok for PulseView. Committed sample captures let everything be tested without hardware.
 - **Decoders.**
   - **Structure:** a generic EXI layer, plus one decoder per device in `sp1der-core`.
-  - **BBA:** the BBA decoder lives here, so the BBA project never needs Rust.
+  - **BBA:** a decoder for the original Broadband Adapter's register traffic lives here as well. DUT projects that work with BBA-style devices then don't need Rust tooling of their own.
   - **Runtime-loaded decoders:** wait until someone needs them.
 - **Reference traces.** A converter turns Dolphin's EXI logging into the same one-line format, for diffing hardware against emulation. First check what Dolphin actually logs.
 - **DUT flashing.**
@@ -141,7 +141,7 @@ M0 and M1 need no console. M2 can run alongside them.
 | M4 | First real captures, with no DUT fitted | A device-ID probe of SP1 is captured (from Swiss, if the IPL doesn't probe SP1; see [exi-facts.md](exi-facts.md#open-questions)), and the real EXI clock is measured. Boot ROM and SD Gecko (slot A) reads are captured, and the SD reads match a known file. |
 | M5 | Agent loop and release: MCP server, a Claude Code skill, and `AGENTS.md` updated with MCP and hardware-in-the-loop usage | Claude Code runs flash DUT, arm, operator prompt, wait, decode and compare, with no help beyond the power switch. Tag v0.1. |
 | M5b | Browser GUI | With only Chrome, a live capture of the SP1 device-ID probe is visible, and Firefox opens the saved file |
-| M6 | Enclosure and first batch (about 10 units), after M3 confirms the board outline | Every unit passes `factory-test`, and the printed enclosure fits a console without sanding |
+| M6 | Enclosure and repeatable assembly, after M3 confirms the board outline | Every assembled unit passes `factory-test`, and the printed enclosure fits a console without sanding |
 
 ## Risks and open questions
 

@@ -4,11 +4,11 @@ This file is the canonical instruction set for every coding agent working in thi
 
 ## What this project is
 
-SP1der is an open-source EXI bus analyzer and development board for the GameCube's Serial Port 1 (SP1). It plugs into SP1 like the original Broadband Adapter. It carries an RP2350 logic analyzer connected to the host over USB-C, and a socket for a device-under-test (DUT) board.
+SP1der is an open-source EXI bus analyzer and development board for the GameCube's Serial Port 1 (SP1). It plugs into SP1 with no console modifications. It carries an RP2350 logic analyzer connected to the host over USB-C, and a socket for a device-under-test (DUT) board.
 
 A coding agent can arm, trigger, and read captures on its own. A human operator handles only physical steps: power, discs, memory cards, and plugging the board in.
 
-The first DUT will be a Wi-Fi BBA emulator, which is developed in a **separate project**. SP1der must never depend on that project's choices.
+DUT projects live in their own repositories. SP1der must work for any DUT a user builds. It must never assume a particular DUT project, chip, or firmware language.
 
 - Architecture and milestones: [docs/architecture.md](docs/architecture.md)
 - EXI facts and their verification status: [docs/exi-facts.md](docs/exi-facts.md)
@@ -88,4 +88,4 @@ Milestone labels are `milestone: m0` to `milestone: m6`. M5b (browser GUI) issue
 
 ## Development environment notes
 
-The maintainer develops on Arch Linux under WSL2. USB devices reach WSL2 through usbipd-win, and boards re-enumerate on reset. See [docs/dev-environment.md](docs/dev-environment.md) before debugging "device not found" problems.
+WSL2 is a supported development environment. USB devices reach WSL2 through usbipd-win, and boards re-enumerate on reset. See [docs/dev-environment.md](docs/dev-environment.md) before debugging "device not found" problems.
