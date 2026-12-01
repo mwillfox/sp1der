@@ -17,24 +17,46 @@ DUT projects live in their own repositories. SP1der must work for any DUT a user
 
 ## Current status
 
-Planning is done, and no code exists yet. The next milestone is **M0**, a tooling skeleton: the Cargo workspace, the capture file format, the generic EXI decoder, and a CLI tested against synthetic captures. Build and test commands get added here when M0 lands.
+Milestone **M0** (tooling skeleton) is in progress: the Cargo workspace, the `.sp1cap` capture format, the generic EXI decoder, and `sp1der decode`, all tested against committed synthetic captures. There is no firmware, USB, MCP server or GUI yet.
 
-## Planned repository layout
+## Repository layout
 
-All SP1der code, firmware and host, lives in one Cargo workspace.
+All SP1der code lives in this repository. The host and WASM crates form the root Cargo workspace. The firmware will be a separate Cargo workspace under `crates/sp1der-fw`, excluded from the root one, so root `cargo` commands never mix targets ([decision 13](docs/decisions.md)).
 
 | Path | Crate / content | Notes |
 | --- | --- | --- |
 | `crates/sp1der-proto` | Wire format shared by firmware and host: USB packets, capture records, command set | `no_std`. The **only** place a byte that crosses USB is defined. |
-| `crates/sp1der-fw` | Analyzer firmware (embassy-rp: PIO capture, DMA, USB, debug probe, current monitor) | Target `thumbv8m.main-none-eabihf` |
+| `crates/sp1der-fw` | Analyzer firmware (embassy-rp: PIO capture, DMA, USB, debug probe, current monitor). Not created yet. | Own Cargo workspace, target `thumbv8m.main-none-eabihf`. Build from inside its directory. |
 | `crates/sp1der-core` | `.sp1cap` format, generic EXI decoder, device decoders (SD-in-SPI, boot ROM, RTC/SRAM, BBA) | No OS dependencies, so it also builds for `wasm32-unknown-unknown` |
-| `crates/sp1der` | One binary: the CLI, plus `sp1der mcp` (an MCP server over stdio, using `rmcp`) | USB access through `nusb` |
-| `crates/sp1der-web` | Browser GUI (WebUSB live view plus an offline `.sp1cap` viewer) | `sp1der-core` compiled to WASM, served as a static site |
+| `crates/sp1der` | One binary: the CLI (`sp1der decode` today), plus `sp1der mcp` later (an MCP server over stdio, using `rmcp`) | USB access through `nusb` (later) |
+| `crates/sp1der-web` | Browser GUI (WebUSB live view plus an offline `.sp1cap` viewer). Not created yet. | `sp1der-core` compiled to WASM, served as a static site |
+| `fixtures/` | Committed sample captures and expected decoder output | Generated; see [docs/sp1cap-format.md](docs/sp1cap-format.md#sample-captures) |
 | `hardware/` | KiCad project for the SP1der board | CERN-OHL-S-2.0 (license file added with the first hardware files) |
 | `enclosure/` | Parametric enclosure source plus STL/STEP exports | CERN-OHL-S-2.0, like `hardware/`. Started only after the board outline is verified (M3). |
 | `docs/` | Project documentation | |
 
-Paths are planned and may change when M0 creates them. Update this table when they do.
+Update this table when paths change.
+
+## Build and test
+
+Run these from the repository root. They cover the host crates only; none of them touch the firmware workspace.
+
+```sh
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+cargo build -p sp1der-core --target wasm32-unknown-unknown   # sp1der-core must stay OS-free
+cargo build -p sp1der-proto --target thumbv8m.main-none-eabihf   # sp1der-proto must stay no_std
+
+cargo run -p sp1der -- decode fixtures/synthetic-basic.sp1cap --limit 20
+```
+
+After an intentional change to the synthetic generator, the format or the decoder output, regenerate the fixtures and review the diff:
+
+```sh
+SP1DER_BLESS=1 cargo test -p sp1der-core --test fixtures
+SP1DER_BLESS=1 cargo test -p sp1der --test decode_cli
+```
 
 ## Hard rules
 
@@ -81,7 +103,7 @@ Milestone labels are `milestone: m0` to `milestone: m6`. M5b (browser GUI) issue
 
 ## Conventions
 
-- Rust stable, `cargo fmt`, and `cargo clippy` with no warnings once the workspace exists. Pin pre-1.0 embedded crates (`embassy-rp`, `embassy-executor`, `embassy-usb`) to exact versions.
+- Rust stable (edition 2024), `cargo fmt`, and `cargo clippy` with no warnings. Pin pre-1.0 embedded crates (`embassy-rp`, `embassy-executor`, `embassy-usb`) to exact versions.
 - Keep `sp1der-core` free of OS dependencies so it builds for WASM.
 - Tests that need hardware are marked and skipped by default. Everything else runs in CI against committed sample captures.
 - Prose in docs: short sentences, concrete numbers with units, and sources linked beside any external fact.
