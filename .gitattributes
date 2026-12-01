@@ -1,0 +1,4 @@
+# Capture files are binary: never convert line endings.
+*.sp1cap binary
+# Golden decoder output is compared byte for byte.
+fixtures/*.txt text eol=lf
