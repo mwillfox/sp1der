@@ -581,10 +581,17 @@ impl Progress {
     }
 }
 
-/// Format a duration like `sp1der decode` formats times (`us`, `ms`, `s`).
+/// Format a duration compactly: whole units as `30s`, `500ms` or `20us`,
+/// anything else like `sp1der decode` formats times (`16.224ms`).
 pub fn duration_text(d: Duration) -> String {
     let ns = u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
-    text::rel_time(ns).trim_start_matches('+').to_string()
+    match ns {
+        0 => "0s".into(),
+        n if n.is_multiple_of(1_000_000_000) => format!("{}s", n / 1_000_000_000),
+        n if n.is_multiple_of(1_000_000) => format!("{}ms", n / 1_000_000),
+        n if n.is_multiple_of(1_000) && n < 1_000_000 => format!("{}us", n / 1_000),
+        n => text::rel_time(n).trim_start_matches('+').to_string(),
+    }
 }
 
 /// Errors from a device call.

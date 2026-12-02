@@ -1,5 +1,7 @@
 //! SP1der command-line tool.
 
+mod device_cmd;
+
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Write};
 use std::path::PathBuf;
@@ -27,6 +29,21 @@ enum Command {
     /// --offset to continue from. Runs of identical transactions collapse
     /// into one "xN identical" line.
     Decode(DecodeArgs),
+
+    /// Show what the selected device reports about itself.
+    ///
+    /// USB devices are not supported yet: select a simulated device with
+    /// --sim or --sim-replay FILE.
+    Info(device_cmd::InfoArgs),
+
+    /// Arm a capture, wait for it with a timeout, and write a .sp1cap file.
+    ///
+    /// Prints the operator action (the physical step a human must take),
+    /// progress lines, and a bounded summary with a short decoded preview.
+    /// Exit status: 0 complete (overflow is reported as a warning), 1 error,
+    /// 2 usage error, 3 trigger timeout (no file written), 4 stream broke
+    /// off (the file holds the records received before the break).
+    Capture(device_cmd::CaptureArgs),
 }
 
 #[derive(clap::Args)]
@@ -86,6 +103,8 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
         Command::Decode(args) => run_decode(&args),
+        Command::Info(args) => device_cmd::run_info(&args),
+        Command::Capture(args) => device_cmd::run_capture(&args),
     }
 }
 
