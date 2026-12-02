@@ -4,7 +4,7 @@ This file is the canonical instruction set for every coding agent working in thi
 
 ## What this project is
 
-SP1der is an open-source EXI bus analyzer and development board for the GameCube's Serial Port 1 (SP1). It plugs into SP1 with no console modifications. It carries an RP2350 logic analyzer connected to the host over USB-C, and a socket for a device-under-test (DUT) board.
+SP1der is an open-source EXI bus analyzer and development board for the GameCube's Serial Port 1 (SP1). It plugs into SP1 with no console modifications. It carries an RP2350 logic analyzer (a Raspberry Pi Pico 2) connected to the host over USB, and a socket for a device-under-test (DUT) board.
 
 A coding agent can arm, trigger, and read captures on its own. A human operator handles only physical steps: power, discs, memory cards, and plugging the board in.
 
