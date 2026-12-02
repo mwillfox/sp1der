@@ -100,17 +100,20 @@ Example decoded output (an illustrative format, not real data):
 #0014  +1.215ms  cs2  x37 identical, next at +3.410ms
 ```
 
-`sp1der capture` prints the operator action, a few progress lines (on state changes, and at most about 8 while waiting for the trigger), and a bounded summary with a 10-line decoded preview. It exits with 0 when complete (overflow is a warning), 3 on trigger timeout (no file written), and 4 when the stream breaks off (the file keeps what arrived). `--max-duration` (default 60 s) bounds the capture after the trigger, so the whole run is bounded by `--timeout` plus `--max-duration`.
+`sp1der capture` prints the operator action, progress lines, and a bounded summary with a 10-line decoded preview. Progress lines appear on each state change and at most 8 more per phase (waiting, capturing), so a run prints at most 19 whatever its duration. It exits with 0 when complete (overflow is a warning), 3 on trigger timeout (no file written), and 4 when the stream breaks off (the file keeps what arrived). Any other failure, including stdout closing mid-capture, aborts the device, removes the unfinished file, and exits with 1. An existing `-o` file is removed once the device is armed, so after a run the file exists only if that run wrote it.
+
+`--max-duration` (default 60 s) bounds the capture after the trigger, so the whole run is bounded by `--timeout` plus `--max-duration`. The host enforces that on the wall clock too: if the device has not finished 10 s after that, the host aborts it (3 attempts, 5 s each) and reports a device that will not stop as an error.
 
 ### Device interface
 
-`sp1der_core::device` defines the host-side interface every capture backend implements ([decision 15](decisions.md)):
+`sp1der_core::device` defines the host-side interface every capture backend implements ([decision 16](decisions.md)):
 
-- **`Device`**: `info`, `arm(CaptureRequest)`, `wait(timeout)` returning `Progress`, `take_records(max)`, `capture_header`, `abort`. No call blocks past its timeout.
+- **`Device`**: `info`, `arm(CaptureRequest)`, `wait(timeout)` returning `Progress`, `take_records(max)`, `capture_header`, `abort(timeout)`. No call blocks past its timeout. `wait` is the only call that reads the transport, so stream errors surface there; `take_records` only drains what `wait` received. `info` cannot fail: a USB backend reads the device info once when it opens the device and caches it.
 - **`CaptureRequest`**: mode, trigger (`now`, `cs`, `csN`, `pattern:HEX[@N]`, `int`), trigger timeout (required), limits (max transactions, max duration), and an optional operator prompt.
 - **`OperatorAction`**: returned by `arm`. Kind, whether a human is required, a one-sentence instruction, notes, and the deadline. The MCP `arm_capture` tool returns it verbatim as `operator_action`.
 - **Results**: records are the `.sp1cap` `Record`s (transactions and overflow records). A capture ends as complete (limit or end of data), trigger timeout, aborted, or truncated (stream broke off).
-- **Backends**: `device::sim::SimDevice` replays a capture or generates synthetic traffic on a virtual clock, with injectable faults. The USB backend will translate the `sp1der-proto` protocol (issue #6) into the same types.
+- **Backends**: `device::sim::SimDevice` replays a capture or generates synthetic traffic on a virtual clock, with injectable faults. Each `wait` handles at most 65,536 records, so dense traffic can't make one call run long. The USB backend will translate the `sp1der-proto` protocol (issue #6) into the same types.
+- **Host-native only.** The trait is synchronous, so it fits the CLI and the MCP server (on a blocking thread) but cannot be implemented over WebUSB, where every transfer is a promise and the page must never block. The browser GUI will drive a sans-IO capture state machine instead: the page awaits WebUSB transfers and feeds the bytes in, and the same domain types come out. A USB backend for the CLI can then wrap that state machine around a blocking `nusb` transport. This split is planned, not built.
 
 ### Other host pieces
 
