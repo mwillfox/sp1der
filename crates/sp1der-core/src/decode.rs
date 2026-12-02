@@ -151,12 +151,22 @@ pub fn format_record(index: u64, record: &Record, max_bytes: usize) -> String {
     }
 }
 
+/// Maximum characters shown from a header string (source, firmware).
+pub const HEADER_MAX_CHARS: usize = 64;
+
+/// Maximum pin map entries shown in the header line.
+pub const HEADER_MAX_PINS: usize = 16;
+
 /// One-line summary of a capture header, starting with `#`.
+///
+/// Headers are untrusted input, so the line is bounded: strings are cut to
+/// [`HEADER_MAX_CHARS`] characters and the pin map to [`HEADER_MAX_PINS`]
+/// entries, each with a count of what was left out.
 pub fn header_line(version: (u16, u16), h: &Header) -> String {
     let mut s = format!("# sp1cap {}.{}", version.0, version.1);
     let opt = |v: &Option<String>| {
         v.as_deref()
-            .map(text::one_line)
+            .map(|v| text::bounded(v, HEADER_MAX_CHARS))
             .unwrap_or_else(|| "-".into())
     };
     s.push_str(&format!("  source={}", opt(&h.source)));
@@ -170,14 +180,21 @@ pub fn header_line(version: (u16, u16), h: &Header) -> String {
         None => s.push_str("  start=-"),
     }
     if let Some(pin_map) = h.pin_map.as_ref().filter(|p| !p.is_empty()) {
-        let pins: Vec<String> = pin_map
+        let mut pins: Vec<String> = pin_map
             .iter()
+            .take(HEADER_MAX_PINS)
             .map(|p| match p.signal.name() {
                 Some(name) => format!("{name}:{}", p.gpio),
                 None => format!("sig{}:{}", p.signal.0, p.gpio),
             })
             .collect();
+        if pin_map.len() > HEADER_MAX_PINS {
+            pins.push(format!("+{} more", pin_map.len() - HEADER_MAX_PINS));
+        }
         s.push_str(&format!("  pins={}", pins.join(",")));
+    }
+    if !h.unknown_fields.is_empty() {
+        s.push_str(&format!("  unknown_fields={}", h.unknown_fields.len()));
     }
     s
 }
@@ -543,6 +560,35 @@ mod tests {
         let s = String::from_utf8(out).unwrap();
         assert_eq!(s.lines().count(), 2);
         assert!(s.contains("x2 identical, to end of capture"));
+    }
+
+    #[test]
+    fn header_line_is_bounded_for_hostile_headers() {
+        let h = Header {
+            source: Some("s".repeat(60_000)),
+            firmware: Some("\u{202E}fw\n".repeat(10_000)),
+            // A 64 KiB header's worth of pin map entries.
+            pin_map: Some(
+                (0..32_000)
+                    .map(|i| sp1der_proto::PinAssignment {
+                        signal: sp1der_proto::Signal((i % 256) as u8),
+                        gpio: (i % 256) as u8,
+                    })
+                    .collect(),
+            ),
+            unknown_fields: (0..100).map(|t| (100 + t, vec![0; 10])).collect(),
+            ..Header::default()
+        };
+        let line = header_line((1, 0), &h);
+        assert!(line.len() < 600, "{} bytes: {line}", line.len());
+        assert!(!line.contains('\n') && !line.contains('\u{202E}'));
+        assert!(line.contains(&format!(
+            "source={}...(+{} bytes)",
+            "s".repeat(64),
+            60_000 - 64
+        )));
+        assert!(line.contains(",+31984 more"));
+        assert!(line.ends_with("  unknown_fields=100"));
     }
 
     #[test]

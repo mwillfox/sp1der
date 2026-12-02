@@ -22,7 +22,9 @@ pub(crate) fn hz(hz: u32) -> String {
     let hz = u64::from(hz);
     if hz == 0 {
         "?MHz".to_string()
-    } else if hz >= 1_000_000 {
+    } else if hz >= 999_950 {
+        // Pick the unit after rounding, so 999,950 Hz is 1.0MHz, not
+        // 1000.0kHz.
         let tenths = (hz + 50_000) / 100_000;
         format!("{}.{}MHz", tenths / 10, tenths % 10)
     } else {
@@ -55,16 +57,52 @@ pub(crate) fn utc(unix_ns: i64) -> String {
     )
 }
 
-/// Replace control characters with `?` so untrusted strings from a capture
-/// header can't break one-line output.
-pub(crate) fn one_line(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        if c.is_control() {
-            out.push('?');
-        } else {
-            out.push(c);
+/// Whether a character could break or disguise one-line output: control
+/// characters, Unicode line and paragraph separators, and Unicode format
+/// characters (category Cf: bidi overrides and isolates, zero-width
+/// characters, soft hyphen, tag characters and similar).
+fn is_unsafe_char(c: char) -> bool {
+    if c.is_control() {
+        return true;
+    }
+    matches!(
+        u32::from(c),
+        0x00AD
+            | 0x0600..=0x0605
+            | 0x061C
+            | 0x06DD
+            | 0x070F
+            | 0x0890..=0x0891
+            | 0x08E2
+            | 0x180E
+            | 0x200B..=0x200F
+            | 0x2028..=0x202E
+            | 0x2060..=0x2064
+            | 0x2066..=0x206F
+            | 0xFEFF
+            | 0xFFF9..=0xFFFB
+            | 0x110BD
+            | 0x110CD
+            | 0x13430..=0x1343F
+            | 0x1BCA0..=0x1BCA3
+            | 0x1D173..=0x1D17A
+            | 0xE0001
+            | 0xE0020..=0xE007F
+    )
+}
+
+/// Make an untrusted string (for example from a capture header) safe for
+/// one-line output: unsafe characters (see [`is_unsafe_char`]) become `?`,
+/// and anything after `max_chars` characters is replaced by
+/// `...(+N bytes)`, where N counts the UTF-8 bytes not shown.
+pub(crate) fn bounded(s: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for (count, (i, c)) in s.char_indices().enumerate() {
+        if count == max_chars {
+            let _ = write!(out, "...(+{} bytes)", s.len() - i);
+            break;
         }
+        out.push(if is_unsafe_char(c) { '?' } else { c });
     }
     out
 }
@@ -104,6 +142,10 @@ mod tests {
         assert_eq!(hz(26_960_000), "27.0MHz");
         assert_eq!(hz(1_000_000), "1.0MHz");
         assert_eq!(hz(500_000), "500.0kHz");
+        assert_eq!(hz(999_949), "999.9kHz");
+        assert_eq!(hz(999_950), "1.0MHz");
+        assert_eq!(hz(999_999), "1.0MHz");
+        assert_eq!(hz(1), "0.0kHz");
         assert_eq!(hz(u32::MAX), "4295.0MHz");
     }
 
@@ -122,8 +164,18 @@ mod tests {
     }
 
     #[test]
-    fn one_line_strips_controls() {
-        assert_eq!(one_line("a\nb\tc"), "a?b?c");
+    fn bounded_strips_unsafe_and_caps_length() {
+        assert_eq!(bounded("a\nb\tc", 64), "a?b?c");
+        assert_eq!(bounded("ab\u{202E}cd\u{200B}e\u{2028}", 64), "ab?cd?e?");
+        assert_eq!(bounded("", 4), "");
+        assert_eq!(bounded("abcd", 4), "abcd");
+        assert_eq!(bounded("abcdef", 4), "abcd...(+2 bytes)");
+        // Multi-byte characters count once and the remainder is in bytes.
+        assert_eq!(bounded("ééééé", 3), "ééé...(+4 bytes)");
+        assert_eq!(
+            bounded(&"x".repeat(60_000), 64).len(),
+            64 + "...(+59936 bytes)".len()
+        );
     }
 
     #[test]
