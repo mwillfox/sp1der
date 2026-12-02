@@ -1,0 +1,21 @@
+# sp1cap 1.0  source=synthetic seed=1  fw=-  nominal=16.0MHz  start=2026-11-30T00:00:00Z  pins=CLK:2,DO:3,DI:4,CS:5,INT:6
+#0000  +0ns  cs-  16.0MHz  out 10 24 b5 1d | in 88 8d 0a fb
+#0001  +12.484us  cs-  16.0MHz  out b6 32 71 01 | in 1e 6c 24 91
+#0002  +17.873us  cs-  16.0MHz  out 00 1d 5b bf | in f1 2d d6 00
+#0003  +26.704us  cs2  16.0MHz  out 00 00 00 00 | in 04 02 02 00
+#0004  +41.439us  cs2  16.0MHz  out 80 00 00 00 | in -- -- -- --
+#0005  +59.537us  cs2  x40 identical, next at +601.156us
+#0045  +601.156us  cs2  16.0MHz  out 80 00 00 00 | in 00 00 00 01
+#0046  +608.062us  cs1  4.0MHz  out 20 00 | in -- --
+#0047  +618.178us  cs1  4.0MHz  out 20 00 | in -- --
+#0048  +640.446us  cs2  16.0MHz  out a0 00 01 00 -- -- -- -- -- -- -- -- -- -- -- -- | in 92 4e d3 3e 18 26 5f b4 ee 68 a8 01 db 27 27 e6 +16
+#0049  +659.565us  OVERFLOW  5 transactions lost
+#0050  +709.565us  cs2  16.0MHz  out a0 00 02 00 -- -- -- -- -- -- -- -- -- -- -- -- | in a0 00 9b 90 e4 b7 c1 ed e4 52 c1 56 b9 65 52 56 +496  [truncated]
+#0051  +976.082us  cs0  ?MHz  out 7f | in ff
+#0052  +979.588us  cs0  16.0MHz  out 77 a0 3a 0e | in fe 62 f1 78
+#0053  +985.916us  cs1  2.0MHz  out 91 f5 dd 1c | in e8 56 d6 b1
+#0054  +1.010ms  cs0  4.0MHz  out a1 65 35 fc | in f4 67 21 e2
+#0055  +1.029ms  cs1  2.0MHz  out 23 0d 5a fa | in 46 80 85 68
+#0056  +1.064ms  cs0  4.0MHz  out e2 | in f2
+#0057  +1.080ms  cs2  16.0MHz  out 80 00 00 00 | in -- -- -- --
+#0058  +1.092ms  cs2  x2 identical, to end of capture

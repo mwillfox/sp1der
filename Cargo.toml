@@ -1,0 +1,28 @@
+# Root workspace: host and WASM crates only.
+#
+# The analyzer firmware (`crates/sp1der-fw`, target thumbv8m.main-none-eabihf)
+# will be its own Cargo workspace, excluded here, so that a plain
+# `cargo build`, `cargo test` or `cargo clippy` at the repository root never
+# mixes targets. See decision 13 in docs/decisions.md.
+[workspace]
+resolver = "3"
+members = ["crates/sp1der-proto", "crates/sp1der-core", "crates/sp1der"]
+exclude = ["crates/sp1der-fw"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+# 1.88: let chains and slice::as_chunks.
+rust-version = "1.88"
+license = "MIT"
+repository = "https://github.com/mwillfox/sp1der"
+# Nothing is published to crates.io before the v0.1 release (M5).
+publish = false
+
+[workspace.dependencies]
+sp1der-proto = { path = "crates/sp1der-proto" }
+sp1der-core = { path = "crates/sp1der-core" }
+clap = { version = "4.6", features = ["derive"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
