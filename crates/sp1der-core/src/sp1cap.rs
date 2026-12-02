@@ -21,7 +21,8 @@ use std::fmt;
 use std::io::{self, Read, Write};
 
 use sp1der_proto::{
-    self as proto, OverflowRecord, PinAssignment, RecordKind, RecordPrefix, TransactionHeader,
+    self as proto, FirmwareVersion, OverflowRecord, PinAssignment, PinMap, RecordKind,
+    RecordPrefix, TransactionHeader,
 };
 
 use crate::model::{Record, Transaction};
@@ -55,9 +56,10 @@ pub mod field {
     pub const NOMINAL_CLOCK: u16 = 2;
     /// What produced the capture (UTF-8).
     pub const SOURCE: u16 = 3;
-    /// Analyzer firmware version (UTF-8).
+    /// Analyzer firmware version, encoded as
+    /// [`FirmwareVersion`](sp1der_proto::FirmwareVersion).
     pub const FIRMWARE: u16 = 4;
-    /// Pin map: a list of 2-byte (signal, gpio) entries.
+    /// Pin map, encoded as [`PinMap`](sp1der_proto::PinMap).
     pub const PIN_MAP: u16 = 5;
 }
 
@@ -254,21 +256,18 @@ fn parse_header(buf: &[u8], base: u64) -> Result<Header, CaptureError> {
                     Some(proto::read_u32(value).map_err(|e| corrupt(at, e.to_string()))?);
             }
             field::SOURCE => h.source = Some(utf8()?),
-            field::FIRMWARE => h.firmware = Some(utf8()?),
+            // Firmware version and pin map values use the sp1der-proto
+            // encodings the device reports over USB (hard rule 2).
+            field::FIRMWARE => {
+                let fw = FirmwareVersion::decode(value)
+                    .map_err(|_| corrupt(at, format!("header field {tag} is not valid UTF-8")))?;
+                h.firmware = Some(fw.as_str().to_owned());
+            }
             field::PIN_MAP => {
-                if len % PinAssignment::LEN != 0 {
-                    return Err(corrupt(
-                        at,
-                        format!("pin map length {len} is not a multiple of 2"),
-                    ));
-                }
-                let mut pins = Vec::with_capacity(len / PinAssignment::LEN);
-                for chunk in value.as_chunks::<{ PinAssignment::LEN }>().0 {
-                    pins.push(
-                        PinAssignment::decode(chunk).map_err(|e| corrupt(at, e.to_string()))?,
-                    );
-                }
-                h.pin_map = Some(pins);
+                let pins = PinMap::decode(value).map_err(|_| {
+                    corrupt(at, format!("pin map length {len} is not a multiple of 2"))
+                })?;
+                h.pin_map = Some(pins.iter().collect());
             }
             _ => h.unknown_fields.push((tag, value.to_vec())),
         }
@@ -290,13 +289,13 @@ fn encode_header(h: &Header) -> Result<Vec<u8>, CaptureError> {
         fields.push((field::SOURCE, s.as_bytes().to_vec()));
     }
     if let Some(s) = &h.firmware {
-        fields.push((field::FIRMWARE, s.as_bytes().to_vec()));
+        fields.push((field::FIRMWARE, FirmwareVersion(s).as_bytes().to_vec()));
     }
     if let Some(pins) = &h.pin_map {
-        fields.push((
-            field::PIN_MAP,
-            pins.iter().flat_map(|p| p.encode()).collect(),
-        ));
+        let mut value = vec![0u8; PinMap::encoded_len(pins)];
+        PinMap::encode(pins, &mut value)
+            .map_err(|e| CaptureError::InvalidInput(format!("pin map: {e}")))?;
+        fields.push((field::PIN_MAP, value));
     }
     let mut seen = BTreeSet::new();
     for (tag, value) in &h.unknown_fields {
