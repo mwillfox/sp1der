@@ -88,11 +88,15 @@ fn cs_filter_and_no_collapse() {
     let out = decode("synthetic-basic.sp1cap", &["--cs", "1"]);
     let text = stdout(&out);
     let body: Vec<&str> = text.lines().skip(1).collect();
-    assert!(!body.is_empty());
-    assert!(
-        body.iter()
-            .all(|l| l.contains("  cs1  ") || l.contains("OVERFLOW")),
-        "{text}"
+    assert_eq!(
+        body,
+        vec![
+            "#0046  +608.062us  cs1  4.0MHz  out 20 00 | in -- --",
+            "#0047  +618.178us  cs1  4.0MHz  out 20 00 | in -- --",
+            "#0049  +659.565us  OVERFLOW  5 transactions lost",
+            "#0053  +985.916us  cs1  2.0MHz  out 91 f5 dd 1c | in e8 56 d6 b1",
+            "#0055  +1.029ms  cs1  2.0MHz  out 23 0d 5a fa | in 46 80 85 68",
+        ]
     );
 
     let out = decode("synthetic-basic.sp1cap", &["--cs", "none"]);
@@ -141,6 +145,74 @@ fn truncated_capture_prints_what_it_can_then_fails() {
         "{}",
         stderr(&out)
     );
+}
+
+#[test]
+fn read_error_after_limit_still_prints_continuation() {
+    // Records 57-59 are identical; the truncated fixture cuts #59 short.
+    let out = decode(
+        "synthetic-truncated.sp1cap",
+        &["--offset", "57", "--limit", "1"],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    let text = stdout(&out);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 3, "{text}");
+    assert!(lines[1].starts_with("#0057  "));
+    assert_eq!(
+        lines[2],
+        "-- limit of 1 lines reached; continue with --offset 58"
+    );
+    assert!(stderr(&out).contains("truncated record body"));
+}
+
+#[test]
+fn offset_past_end_says_so() {
+    let out = decode("synthetic-basic.sp1cap", &["--offset", "60"]);
+    assert!(out.status.success());
+    let text = stdout(&out);
+    assert_eq!(
+        text.lines().nth(1),
+        Some("-- offset 60 is past the last record (60 records)")
+    );
+}
+
+#[test]
+fn oversized_header_prints_a_bounded_line() {
+    use sp1der_core::model::{PinAssignment, Signal};
+    use sp1der_core::sp1cap::{Capture, Header};
+
+    // Fill most of the 64 KiB header limit with a long string and a long
+    // pin map.
+    let header = Header {
+        source: Some("s".repeat(32_000)),
+        pin_map: Some(
+            (0..16_000)
+                .map(|i| PinAssignment {
+                    signal: Signal((i % 8) as u8),
+                    gpio: (i % 30) as u8,
+                })
+                .collect(),
+        ),
+        ..Header::default()
+    };
+    let cap = Capture {
+        header,
+        records: vec![],
+    };
+    let path = std::env::temp_dir().join(format!(
+        "sp1der-oversized-header-{}.sp1cap",
+        std::process::id()
+    ));
+    std::fs::write(&path, cap.to_bytes().unwrap()).unwrap();
+    let out = sp1der(&["decode", path.to_str().unwrap()]);
+    let _ = std::fs::remove_file(&path);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let text = stdout(&out);
+    let first = text.lines().next().unwrap();
+    assert!(first.len() < 400, "{} bytes", first.len());
+    assert!(first.contains("...(+31936 bytes)"));
+    assert!(first.contains(",+15984 more"));
 }
 
 #[test]
