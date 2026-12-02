@@ -4,6 +4,7 @@ Version **1.0**. A `.sp1cap` file holds one capture: a short preamble, a header 
 
 - Reader and writer: `crates/sp1der-core/src/sp1cap.rs`.
 - Record encodings (shared with the future USB stream): `crates/sp1der-proto/src/lib.rs`. Per [AGENTS.md](../AGENTS.md) hard rule 2, record bytes are defined only there.
+- Header field encodings live in `sp1der-core` for now, because only files use them. Pin map entries are already in `sp1der-proto`. When the USB protocol lands (issue #6) and the device reports its pin map and firmware version over USB, those encodings move to `sp1der-proto` too, so hard rule 2 keeps holding.
 
 ## Conventions
 
@@ -26,7 +27,7 @@ A file with no records is valid. The file ends at a record boundary; anything el
 
 ## Header fields
 
-Each field is `tag` (u16), `len` (u16), then `len` bytes of value. Fields may appear in any order, but each tag at most once. Readers keep fields with unknown tags and write them back unchanged.
+Each field is `tag` (u16), `len` (u16), then `len` bytes of value. Fields may appear in any order, but each tag at most once. Readers keep fields with unknown tags, and record the order fields appeared in.
 
 | Tag | Name | Value | Meaning |
 | --- | --- | --- | --- |
@@ -85,6 +86,15 @@ The body is exactly 12 bytes.
 - **Minor** bump: new header tags, new record kinds, or new flag bits. Old readers skip or preserve them.
 - **Major** bump: anything that changes the meaning or layout of existing fields. Old readers refuse the file with an "unsupported version" error.
 
+## Round trips
+
+Reading a file with `sp1der-core` and writing the same header and records back produces a byte-identical file:
+
+- header fields keep their order, including unknown ones;
+- an empty field (for example a present but empty pin map, or an empty firmware string) stays present;
+- unknown record kinds keep their bodies;
+- the minor version is kept: the writer writes the larger of the file's minor version and its own. A 1.1 file read by a 1.0 reader is written back as 1.1, which stays true because everything the reader didn't understand is preserved.
+
 ## Robustness
 
 The reader never panics on malformed input. Every problem is an error with the byte offset where it was found:
@@ -95,7 +105,7 @@ The reader never panics on malformed input. Every problem is an error with the b
 - a header field that overruns the header, has the wrong fixed size, is not valid UTF-8, or repeats a tag;
 - a transaction whose lengths disagree with its body length, or an overflow body that is not 12 bytes.
 
-Records before the problem are still returned, so `sp1der decode` prints everything it could read, then reports the error and exits with status 1. Record bodies are read incrementally, so a corrupt length on a short file does not allocate the full claimed size.
+Records before the problem are still returned. `sp1der decode` prints everything it could read (and the `--offset` to continue from, if the line limit was reached), then reports the error and exits with status 1. Record bodies are read incrementally, so a corrupt length on a short file does not allocate the full claimed size.
 
 ## Sample captures
 
@@ -103,7 +113,7 @@ Records before the problem are still returned, so `sp1der decode` prints everyth
 
 | File | Contents |
 | --- | --- |
-| `synthetic-basic.sp1cap` | 59 synthetic records: no-CS bursts, a 40-repeat run, a single repeat, a 32-byte block read, an overflow, a truncated 512-byte transfer, an unknown clock, and a run that ends the capture. |
+| `synthetic-basic.sp1cap` | 60 synthetic records (`#0000` to `#0059`): no-CS bursts, a 40-repeat run, a single repeat, a 32-byte block read, an overflow, a truncated 512-byte transfer, an unknown clock, and a run that ends the capture. |
 | `synthetic-truncated.sp1cap` | `synthetic-basic.sp1cap` with the last 7 bytes removed, cutting the last record in half. |
 | `synthetic-basic.decode.txt` | Expected `sp1der decode fixtures/synthetic-basic.sp1cap` output. |
 
@@ -132,6 +142,8 @@ SP1DER_BLESS=1 cargo test -p sp1der --test decode_cli
 - `cs-` means no chip select; `?MHz` means unknown clock.
 - `--` marks a byte position the other direction has but this one does not.
 - Long transfers show `--bytes` columns (default 16), then `+N` for the bytes not shown.
-- Two or more transactions identical to the one before (same chip select, flags, DO and DI bytes; time and clock ignored) collapse into one `xN identical` line, with the time of the next shown record, or `to end of capture`.
+- Two or more transactions identical to the one before (same chip select, flags, DO and DI bytes; time and clock ignored) collapse into one `xN identical` line. The line ends with the time of the next shown record (`next at #N` if that record has no timestamp), `to end of capture`, or `to end of readable data` when reading stopped on an error.
+- With `--cs`, other devices' traffic is hidden, so a run collapses across it.
 - Overflow records print as `OVERFLOW  N transactions lost`. `--cs` keeps them, since they affect every device.
-- `--offset` is a record index. Resuming inside a run prints the first record of the rest of the run in full.
+- `--offset` is a record index. Resuming inside a run prints the first record of the rest of the run in full. An offset at or past the end prints `-- offset N is past the last record (M records)`.
+- The header line is bounded, because headers are untrusted: source and firmware strings show at most 64 characters, then `...(+N bytes)`; the pin map shows at most 16 entries, then `+N more`; unknown fields show only as a count. Control characters, line separators and Unicode format characters (such as bidi overrides) print as `?`.
