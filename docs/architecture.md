@@ -9,7 +9,7 @@ Facts about the EXI bus that this design depends on are tracked separately, with
 
 ## Hardware: the SP1der dev board
 
-The board plugs into SP1 with no console modification. A single USB-C cable runs from the board to the host. It carries captures, DUT flashing and debugging, and DUT logs.
+The board plugs into SP1 with no console modification. A single micro-USB cable runs from the analyzer's Pico 2 to the host. It carries captures, DUT flashing and debugging, and DUT logs.
 
 ### Board blocks
 
@@ -17,7 +17,7 @@ The board plugs into SP1 with no console modification. A single USB-C cable runs
 - **Mechanical envelope.** SP1 is the longest port on the underside of the console, under its front right. Nothing may protrude from the back or the sides of the console.
   - **Analyzer section:** must fit entirely within the SP1 bay's footprint and height allowance, with its USB connector where a Broadband Adapter's network jack sits. The bay dimensions are still to be measured.
   - **DUT section:** a socketed DUT is expected to be taller than the bay allows, so it may stand proud of the console's underside. With a DUT fitted, the console is used standing on its side. Without a DUT, the console sits flat as normal.
-- **Analyzer.** A castellated RP2350 module with USB-C, soldered down. It is powered from USB only, so it runs while the console is off, can capture from the moment the console powers on, and never loads the console's 3.3 V rail. A bare RP2350 is a possible v2.
+- **Analyzer.** A standard Raspberry Pi Pico 2 (RP2350, micro-USB), soldered down by its castellated edges, with its micro-USB port at the network-jack position. A standard Pico 2 is the easiest RP2350 board to source. The RP2350's USB is full-speed (12 Mbit/s) whatever the connector, so a USB-C module would add cost and sourcing trouble without more bandwidth. The analyzer is powered from USB only, so it runs while the console is off, can capture from the moment the console powers on, and never loads the console's 3.3 V rail. A bare RP2350 is a possible v2.
 - **Tap buffer.** A 74LVC244A with power-off isolation (Ioff), powered from the analyzer's 3.3 V. Series resistors (about 33 to 100 Ω, tuned on the bench) sit next to the edge connector to keep stubs short.
   - **Channels:** CLK, DO, DI, CS, INT, EXTIN, plus two spares.
 - **DUT socket.** A 2x20 socket for a Pico 2 W, wired directly to SP1's CLK, DO, DI, CS and INT. A jumper selects whether the DUT is powered from the console's 3.3 V or from the analyzer side.
@@ -25,7 +25,7 @@ The board plugs into SP1 with no console modification. A single USB-C cable runs
   - **Pins:** CLK, DO, DI, CS, INT; DUT 3.3 V (×2, through the current monitor); SWDIO, SWCLK, UART TX/RX, RESET, BOOT; 2 reserved; 5 GND, one next to CLK.
   - **Reserved pins:** unconnected in v1. In v1.1 they become JTAG's TDI and TDO, while SWCLK and SWDIO double as TCK and TMS, so the pinout doesn't change.
   - **Usage:** use the socket or the port, never both.
-- **Debug probe.** The DUT's SWD and UART go to the analyzer, which exposes CMSIS-DAP and a UART bridge over the same USB-C cable.
+- **Debug probe.** The DUT's SWD and UART go to the analyzer, which exposes CMSIS-DAP and a UART bridge over the same USB cable.
 - **DUT power monitor.** The DUT's supply runs through a shunt read by an INA219-class monitor at about 1 to 2 kHz. Readings are timestamped into the capture stream, so current lines up with EXI traffic. The monitor averages out short spikes, so its peaks are lower bounds; test points across the shunt allow a scope.
 - **Self-test header.** Jumpers link spare generator GPIOs to the buffer inputs, with series resistors as in the bench setup. Never fit them while the board is in a console, or while a DUT is fitted and not held in reset, because the DUT drives DI and INT on the same nets.
 - **Test points** on every buffered signal, plus ground.
