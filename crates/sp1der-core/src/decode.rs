@@ -20,8 +20,9 @@
 //!   `+N` count of the bytes not shown.
 //! - A run of two or more transactions identical to the one before (see
 //!   [`Transaction::same_traffic`]) collapses into one `xN identical` line,
-//!   giving the time of the next shown record after the run, or `to end of
-//!   capture` when nothing follows it.
+//!   giving the time of the next shown record after the run (its index if
+//!   it has no timestamp), `to end of capture` when nothing follows it, or
+//!   `to end of readable data` when reading stopped on an error.
 //!
 //! Output is bounded: at most [`DecodeOptions::limit`] lines, after which
 //! [`DecodeSummary::next_offset`] says where to continue.
@@ -83,6 +84,44 @@ pub struct DecodeSummary {
     /// When the line limit stopped output early: the index of the first
     /// record not shown. Pass it as the next offset to continue.
     pub next_offset: Option<u64>,
+    /// The requested offset (non-zero) is at or past the end of the
+    /// capture, so nothing could be shown.
+    pub offset_past_end: bool,
+}
+
+/// A decode that stopped on an error, with what it did before the error.
+///
+/// Lines decoded before the error were already written, and `summary`
+/// (including [`DecodeSummary::next_offset`]) describes them, so callers can
+/// still print a continuation hint before reporting the error.
+#[derive(Debug)]
+pub struct DecodeFailure {
+    /// The read or write error.
+    pub error: CaptureError,
+    /// What was decoded before the error.
+    pub summary: DecodeSummary,
+}
+
+impl std::fmt::Display for DecodeFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.error.fmt(f)
+    }
+}
+
+impl std::error::Error for DecodeFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.error)
+    }
+}
+
+/// What follows a collapsed run.
+enum RunEnd {
+    /// Another shown record, at this index and (if it has one) timestamp.
+    Next { index: u64, ts: Option<u64> },
+    /// The capture ended cleanly.
+    EndOfCapture,
+    /// Reading stopped on an error; there may be more data we can't read.
+    EndOfReadable,
 }
 
 /// Format one transaction line.
@@ -223,17 +262,18 @@ impl<W: Write> Printer<'_, W> {
         Ok(true)
     }
 
-    /// Print a pending run. `then` is the timestamp of the record after it,
-    /// if any. Returns whether it fit.
-    fn flush_run(&mut self, run: Run, then: Option<u64>) -> Result<bool, CaptureError> {
+    /// Print a pending run. Returns whether it fit.
+    fn flush_run(&mut self, run: Run, end: RunEnd) -> Result<bool, CaptureError> {
         if run.count < MIN_COLLAPSE_RUN {
             // Only one repeat: print it as a normal line.
             let line = format_transaction(run.first_index, &run.first, self.opts.max_bytes);
             return self.line(&line);
         }
-        let tail = match then {
-            Some(ts) => format!("next at {}", text::rel_time(ts)),
-            None => "to end of capture".to_string(),
+        let tail = match end {
+            RunEnd::Next { ts: Some(ts), .. } => format!("next at {}", text::rel_time(ts)),
+            RunEnd::Next { index, ts: None } => format!("next at #{index:04}"),
+            RunEnd::EndOfCapture => "to end of capture".to_string(),
+            RunEnd::EndOfReadable => "to end of readable data".to_string(),
         };
         let line = format!(
             "#{:04}  {}  {}  x{} identical, {tail}",
@@ -250,12 +290,14 @@ impl<W: Write> Printer<'_, W> {
 ///
 /// `records` yields records in file order (index = position). Lines go to
 /// `out`. If `records` yields an error, lines decoded before it are written
-/// first (including any pending collapsed run), then the error is returned.
+/// first (including any pending collapsed run, which then ends "to end of
+/// readable data"), and the error comes back in a [`DecodeFailure`] together
+/// with the summary, so a continuation offset is never lost.
 pub fn decode<I, W>(
     records: I,
     opts: &DecodeOptions,
     out: &mut W,
-) -> Result<DecodeSummary, CaptureError>
+) -> Result<DecodeSummary, DecodeFailure>
 where
     I: IntoIterator<Item = Result<Record, CaptureError>>,
     W: Write,
@@ -266,6 +308,24 @@ where
         lines: 0,
     };
     let mut summary = DecodeSummary::default();
+    let result = decode_inner(records, &mut p, &mut summary);
+    summary.lines = p.lines;
+    match result {
+        Ok(()) => Ok(summary),
+        Err(error) => Err(DecodeFailure { error, summary }),
+    }
+}
+
+fn decode_inner<I, W>(
+    records: I,
+    p: &mut Printer<'_, W>,
+    summary: &mut DecodeSummary,
+) -> Result<(), CaptureError>
+where
+    I: IntoIterator<Item = Result<Record, CaptureError>>,
+    W: Write,
+{
+    let opts = p.opts;
     // Last transaction printed (or collapsed into), for repeat detection.
     let mut base: Option<Transaction> = None;
     let mut run: Option<Run> = None;
@@ -276,7 +336,10 @@ where
             Ok(r) => r,
             Err(e) => {
                 if let Some(r) = run.take() {
-                    p.flush_run(r, None)?;
+                    let first_index = r.first_index;
+                    if !p.flush_run(r, RunEnd::EndOfReadable)? {
+                        summary.next_offset = Some(first_index);
+                    }
                 }
                 return Err(e);
             }
@@ -310,15 +373,19 @@ where
 
         if let Some(r) = run.take() {
             let first_index = r.first_index;
-            if !p.flush_run(r, record.timestamp_ns())? {
+            let end = RunEnd::Next {
+                index,
+                ts: record.timestamp_ns(),
+            };
+            if !p.flush_run(r, end)? {
                 summary.next_offset = Some(first_index);
-                break;
+                return Ok(());
             }
         }
         let line = format_record(index, &record, opts.max_bytes);
         if !p.line(&line)? {
             summary.next_offset = Some(index);
-            break;
+            return Ok(());
         }
         base = match record {
             Record::Transaction(t) => Some(t),
@@ -328,12 +395,12 @@ where
 
     if let Some(r) = run.take() {
         let first_index = r.first_index;
-        if !p.flush_run(r, None)? {
+        if !p.flush_run(r, RunEnd::EndOfCapture)? {
             summary.next_offset = Some(first_index);
         }
     }
-    summary.lines = p.lines;
-    Ok(summary)
+    summary.offset_past_end = opts.offset > 0 && opts.offset >= summary.records_read;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -556,10 +623,103 @@ mod tests {
         ];
         let mut out = Vec::new();
         let err = decode(items, &DecodeOptions::default(), &mut out).unwrap_err();
-        assert!(matches!(err, CaptureError::Truncated { offset: 99, .. }));
+        assert!(matches!(
+            err.error,
+            CaptureError::Truncated { offset: 99, .. }
+        ));
+        assert_eq!(err.summary.lines, 2);
+        assert_eq!(err.summary.next_offset, None);
         let s = String::from_utf8(out).unwrap();
         assert_eq!(s.lines().count(), 2);
-        assert!(s.contains("x2 identical, to end of capture"));
+        assert!(s.contains("x2 identical, to end of readable data"));
+    }
+
+    fn truncated() -> CaptureError {
+        CaptureError::Truncated {
+            offset: 99,
+            what: "record body",
+        }
+    }
+
+    #[test]
+    fn error_after_limit_keeps_continuation_offset() {
+        let items = vec![Ok(poll(0)), Ok(poll(1)), Ok(poll(2)), Err(truncated())];
+        let opts = DecodeOptions {
+            limit: 1,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        let err = decode(items, &opts, &mut out).unwrap_err();
+        assert_eq!(String::from_utf8(out).unwrap().lines().count(), 1);
+        assert_eq!(err.summary.lines, 1);
+        assert_eq!(err.summary.records_read, 3);
+        // Records 1 and 2 were not shown: continue from 1.
+        assert_eq!(err.summary.next_offset, Some(1));
+    }
+
+    #[test]
+    fn unknown_record_breaks_a_run() {
+        let recs = vec![
+            poll(0),
+            poll(1),
+            poll(2),
+            Record::Unknown {
+                kind: 0x42,
+                body: vec![1, 2, 3],
+            },
+            poll(4),
+        ];
+        let (s, _) = run(recs, &DecodeOptions::default());
+        let lines: Vec<&str> = s.lines().collect();
+        assert_eq!(
+            lines,
+            vec![
+                "#0000  +0ns  cs2  27.0MHz  out 80 00 00 00 | in -- -- -- --",
+                "#0001  +1ns  cs2  x2 identical, next at #0003",
+                "#0003  unknown record kind 0x42 (3 bytes), skipped",
+                "#0004  +4ns  cs2  27.0MHz  out 80 00 00 00 | in -- -- -- --",
+            ]
+        );
+    }
+
+    #[test]
+    fn cs_filter_collapses_across_other_devices() {
+        let other = |ts| Record::tx(ts, 0, ChipSelect(1), &[ts as u8], &[]);
+        let recs = vec![poll(0), other(1), poll(2), other(3), poll(4), other(5)];
+        let opts = DecodeOptions {
+            cs: Some(ChipSelect(2)),
+            ..Default::default()
+        };
+        let (s, _) = run(recs.clone(), &opts);
+        assert_eq!(
+            s.lines().collect::<Vec<_>>(),
+            vec![
+                "#0000  +0ns  cs2  27.0MHz  out 80 00 00 00 | in -- -- -- --",
+                "#0002  +2ns  cs2  x2 identical, to end of capture",
+            ]
+        );
+        // Without the filter the other device's traffic breaks every run.
+        let (s, _) = run(recs, &DecodeOptions::default());
+        assert_eq!(s.lines().count(), 6);
+    }
+
+    #[test]
+    fn offset_past_end_is_reported() {
+        let recs: Vec<Record> = (0..3).map(poll).collect();
+        let opts = DecodeOptions {
+            offset: 3,
+            ..Default::default()
+        };
+        let (s, sum) = run(recs.clone(), &opts);
+        assert!(s.is_empty());
+        assert!(sum.offset_past_end);
+        assert_eq!(sum.records_read, 3);
+        let opts = DecodeOptions {
+            offset: 2,
+            ..Default::default()
+        };
+        assert!(!run(recs.clone(), &opts).1.offset_past_end);
+        assert!(!run(vec![], &DecodeOptions::default()).1.offset_past_end);
     }
 
     #[test]

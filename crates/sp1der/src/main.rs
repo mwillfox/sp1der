@@ -6,7 +6,9 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
-use sp1der_core::decode::{self, DEFAULT_LIMIT, DEFAULT_MAX_BYTES, DecodeOptions};
+use sp1der_core::decode::{
+    self, DEFAULT_LIMIT, DEFAULT_MAX_BYTES, DecodeFailure, DecodeOptions, DecodeSummary,
+};
 use sp1der_core::model::ChipSelect;
 use sp1der_core::sp1cap::{CaptureError, CaptureReader};
 
@@ -87,6 +89,30 @@ fn main() -> ExitCode {
     }
 }
 
+/// Print the lines that follow the decoded records: where to continue when
+/// the limit was hit, or that the offset is past the end.
+fn write_footer<W: Write>(
+    out: &mut W,
+    opts: &DecodeOptions,
+    summary: &DecodeSummary,
+) -> io::Result<()> {
+    if let Some(next) = summary.next_offset {
+        writeln!(
+            out,
+            "-- limit of {} lines reached; continue with --offset {next}",
+            opts.limit
+        )?;
+    }
+    if summary.offset_past_end {
+        writeln!(
+            out,
+            "-- offset {} is past the last record ({} records)",
+            opts.offset, summary.records_read
+        )?;
+    }
+    Ok(())
+}
+
 /// Exit quietly when the reader of our output goes away (e.g. `| head`).
 fn is_broken_pipe(e: &CaptureError) -> bool {
     matches!(e, CaptureError::Io(io) if io.kind() == io::ErrorKind::BrokenPipe)
@@ -119,16 +145,15 @@ fn run_decode(args: &DecodeArgs) -> ExitCode {
     let header = decode::header_line(reader.version(), reader.header());
     let result = writeln!(out, "{header}")
         .map_err(CaptureError::Io)
-        .and_then(|()| decode::decode(reader, &opts, &mut out))
-        .and_then(|summary| {
-            if let Some(next) = summary.next_offset {
-                writeln!(
-                    out,
-                    "-- limit of {} lines reached; continue with --offset {next}",
-                    opts.limit
-                )?;
-            }
-            Ok(())
+        .and_then(|()| {
+            // On a read error, still print the continuation footer for what
+            // was decoded, then report the error.
+            let (summary, error) = match decode::decode(reader, &opts, &mut out) {
+                Ok(summary) => (summary, None),
+                Err(DecodeFailure { error, summary }) => (summary, Some(error)),
+            };
+            write_footer(&mut out, &opts, &summary)?;
+            error.map_or(Ok(()), Err)
         });
     let flushed = out.flush().map_err(CaptureError::Io);
     match result.and(flushed) {
