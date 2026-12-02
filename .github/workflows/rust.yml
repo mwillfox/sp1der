@@ -11,14 +11,13 @@ permissions:
   contents: read
 
 concurrency:
-  group: rust-${{ github.ref }}
+  # PRs cancel superseded runs; each push to main gets its own group so none is dropped.
+  group: rust-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
-  # Must match `rust-version` in the root Cargo.toml.
-  MSRV: "1.88"
 
 jobs:
   lint:
@@ -34,6 +33,9 @@ jobs:
           toolchain: stable
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Only main saves caches, so PR runs don't evict them.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo doc --locked --no-deps
@@ -52,6 +54,9 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Only main saves caches, so PR runs don't evict them.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo test --locked
 
   targets:
@@ -67,6 +72,9 @@ jobs:
           toolchain: stable
           targets: wasm32-unknown-unknown, thumbv8m.main-none-eabihf
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Only main saves caches, so PR runs don't evict them.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # sp1der-core must stay OS-free.
       - run: cargo build --locked -p sp1der-core --target wasm32-unknown-unknown
       # sp1der-proto must stay no_std.
@@ -80,17 +88,33 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # Read the MSRV from `rust-version` in Cargo.toml, so there is one source of truth.
+      # This uses the runner's preinstalled cargo.
+      - id: msrv
+        name: Read rust-version from Cargo.toml
+        run: |
+          versions=$(cargo metadata --no-deps --format-version 1 | jq -r '[.packages[].rust_version] | unique | .[]')
+          if [ "$(printf '%s\n' "$versions" | wc -l)" -ne 1 ] || [ -z "$versions" ] || [ "$versions" = null ]; then
+            echo "::error::Expected one rust-version across the workspace, got: $versions"
+            exit 1
+          fi
+          echo "MSRV is $versions"
+          echo "version=$versions" >> "$GITHUB_OUTPUT"
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-11-15
         with:
-          toolchain: ${{ env.MSRV }}
+          toolchain: ${{ steps.msrv.outputs.version }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Only main saves caches, so PR runs don't evict them.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo check --locked --all-targets
 
   # Placeholder for the analyzer firmware (issue #7). The firmware is its own
   # Cargo workspace in crates/sp1der-fw (decision 13 in docs/decisions.md), so
   # it is built from inside that directory, with its own Cargo.lock and a
   # .cargo/config.toml that sets the thumbv8m.main-none-eabihf target. Until
-  # the directory exists this job only prints a notice and passes.
+  # the directory exists this job only prints a notice and passes. The firmware
+  # may need extra tools (for example flip-link) added here when it lands.
   firmware:
     name: firmware build
     runs-on: ubuntu-latest
@@ -113,10 +137,18 @@ jobs:
         with:
           toolchain: stable
           targets: thumbv8m.main-none-eabihf
+          components: rustfmt, clippy
       - if: steps.detect.outputs.present == 'true'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: crates/sp1der-fw
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - if: steps.detect.outputs.present == 'true'
+        working-directory: crates/sp1der-fw
+        run: cargo fmt --check
+      - if: steps.detect.outputs.present == 'true'
+        working-directory: crates/sp1der-fw
+        run: cargo clippy --locked -- -D warnings
       - if: steps.detect.outputs.present == 'true'
         working-directory: crates/sp1der-fw
         run: cargo build --locked
