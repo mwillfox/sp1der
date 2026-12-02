@@ -77,7 +77,9 @@ The host and WASM crates share the root Cargo workspace. The firmware is a separ
 | `sp1der-web` | Browser GUI: `sp1der-core` compiled to WASM, as a static site. |
 | `sp1der-py` (later, optional) | PyO3 bindings, only if users ask. |
 
-### CLI (planned)
+### CLI
+
+`decode`, `info` and `capture` exist. USB devices don't yet: `info` and `capture` take `--sim` (synthetic traffic) or `--sim-replay FILE`. The other commands are planned.
 
 ```
 sp1der info                                   # firmware, pin map, clock, buffer size
@@ -98,6 +100,18 @@ Example decoded output (an illustrative format, not real data):
 #0014  +1.215ms  cs2  x37 identical, next at +3.410ms
 ```
 
+`sp1der capture` prints the operator action, a few progress lines (on state changes, and at most about 8 while waiting for the trigger), and a bounded summary with a 10-line decoded preview. It exits with 0 when complete (overflow is a warning), 3 on trigger timeout (no file written), and 4 when the stream breaks off (the file keeps what arrived). `--max-duration` (default 60 s) bounds the capture after the trigger, so the whole run is bounded by `--timeout` plus `--max-duration`.
+
+### Device interface
+
+`sp1der_core::device` defines the host-side interface every capture backend implements ([decision 15](decisions.md)):
+
+- **`Device`**: `info`, `arm(CaptureRequest)`, `wait(timeout)` returning `Progress`, `take_records(max)`, `capture_header`, `abort`. No call blocks past its timeout.
+- **`CaptureRequest`**: mode, trigger (`now`, `cs`, `csN`, `pattern:HEX[@N]`, `int`), trigger timeout (required), limits (max transactions, max duration), and an optional operator prompt.
+- **`OperatorAction`**: returned by `arm`. Kind, whether a human is required, a one-sentence instruction, notes, and the deadline. The MCP `arm_capture` tool returns it verbatim as `operator_action`.
+- **Results**: records are the `.sp1cap` `Record`s (transactions and overflow records). A capture ends as complete (limit or end of data), trigger timeout, aborted, or truncated (stream broke off).
+- **Backends**: `device::sim::SimDevice` replays a capture or generates synthetic traffic on a virtual clock, with injectable faults. The USB backend will translate the `sp1der-proto` protocol (issue #6) into the same types.
+
 ### Other host pieces
 
 - **Capture file (`.sp1cap`).** A versioned header (pin map, speeds, firmware version), then binary transaction records. Specified in [sp1cap-format.md](sp1cap-format.md). It can be exported to VCD/sigrok for PulseView. Committed sample captures let everything be tested without hardware.
@@ -114,7 +128,7 @@ Example decoded output (an illustrative format, not real data):
 
 ### MCP server
 
-- **Tools:** `device_info`, `selftest`, `arm_capture`, `wait_capture` (with a timeout), `decode` (filters and paging), `measure_timing`, `diff_trace`, `flash_dut`, `dut_log`, `dut_power`.
+- **Tools:** `device_info`, `selftest`, `arm_capture`, `wait_capture` (with a timeout; maps to `Device::wait`), `decode` (filters and paging), `measure_timing`, `diff_trace`, `flash_dut`, `dut_log`, `dut_power`.
 - **Physical steps.** `arm_capture` returns a structured `operator_action`, for example "Power on the console with the SD Gecko in slot A". The agent shows it to the human, then calls `wait_capture`.
 
 ### Browser GUI (`sp1der-web`)

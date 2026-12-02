@@ -7,7 +7,7 @@ SP1der is an open-source, agentic development toolkit for the GameCube's **Seria
 - **Logic analysis of anything on EXI channel 0** (memory card slot A, the boot ROM, and SP1 itself), driven by a coding agent, the command line, or a browser.
 - **Developing new SP1 devices.** It has a socket for your board under test, plus built-in flashing, debug logs, and power measurement.
 
-> **Status:** M0 (tooling skeleton) in progress: capture format, EXI decoder and `sp1der decode`, tested against synthetic captures. No firmware or hardware yet. See [docs/architecture.md](docs/architecture.md#milestones).
+> **Status:** M0 (tooling skeleton) in progress: capture format, EXI decoder, `sp1der decode`, and `sp1der info` / `sp1der capture` against a simulated device, tested against synthetic captures. No firmware or hardware yet. See [docs/architecture.md](docs/architecture.md#milestones).
 
 ## What it does
 

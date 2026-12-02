@@ -216,8 +216,8 @@ pub struct CaptureArgs {
     #[command(flatten)]
     device: DeviceArgs,
 
-    /// What starts the capture: now, cs (any chip select), csN, or
-    /// pattern:HEX[@N] (bytes within the first N DO bytes, default 16).
+    /// What starts the capture: now, cs (any chip select), csN, pattern:HEX
+    /// (bytes in the first 16 DO bytes) or pattern:HEX@N (first N bytes).
     #[arg(long, default_value = "cs", value_parser = parse_trigger)]
     trigger: Trigger,
 
