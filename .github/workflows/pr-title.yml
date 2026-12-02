@@ -1,0 +1,38 @@
+# Fails unless the PR title is a Conventional Commit. The title becomes the
+# squash-merge commit subject on main (see AGENTS.md, "Git and GitHub workflow").
+name: PR title
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+
+permissions:
+  pull-requests: read
+
+concurrency:
+  group: pr-title-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  conventional-title:
+    name: Conventional Commit title
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: amannn/action-semantic-pull-request@2252a14e810aa9b85c2d560bd7070c802206ecf6 # v6.1.2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          # Keep in sync with the type list in AGENTS.md and CONTRIBUTING.md.
+          # The scope is optional, and `!` marks a breaking change.
+          types: |
+            feat
+            fix
+            docs
+            chore
+            test
+            ci
+            refactor
+            perf
+            build
+          requireScope: false

@@ -47,6 +47,7 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 cargo build -p sp1der-core --target wasm32-unknown-unknown   # sp1der-core must stay OS-free
 cargo build -p sp1der-proto --target thumbv8m.main-none-eabihf   # sp1der-proto must stay no_std
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
 
 cargo run -p sp1der -- decode fixtures/synthetic-basic.sp1cap --limit 20
 ```
@@ -57,6 +58,17 @@ After an intentional change to the synthetic generator, the format or the decode
 SP1DER_BLESS=1 cargo test -p sp1der-core --test fixtures
 SP1DER_BLESS=1 cargo test -p sp1der --test decode_cli
 ```
+
+### CI
+
+GitHub Actions runs two workflows on every pull request. Both should be green before the maintainer merges.
+
+- **PR title** ([.github/workflows/pr-title.yml](.github/workflows/pr-title.yml)) fails unless the PR title is a Conventional Commit using one of the types listed under [Commit types, scopes, and labels](#commit-types-scopes-and-labels). It re-runs when the title is edited.
+- **Rust** ([.github/workflows/rust.yml](.github/workflows/rust.yml)) also runs on every push to `main`. It runs the commands above on stable Rust with `--locked`: fmt, clippy and doc; tests; and the `wasm32-unknown-unknown` and `thumbv8m.main-none-eabihf` builds. An MSRV job runs `cargo check --locked --all-targets` on the `rust-version` from the root `Cargo.toml` (1.88). Keep the workflow's `MSRV` value in sync when that changes.
+
+The Rust workflow also has a `firmware` job that runs `cargo build --locked` inside `crates/sp1der-fw`. It passes with a notice while that directory does not exist. Once the firmware workspace lands, the job builds it with no workflow change, so commit its `Cargo.lock`.
+
+Third-party actions are pinned to full commit SHAs, with the version in a comment. Update the SHA and the comment together.
 
 ## Hard rules
 
