@@ -12,6 +12,8 @@ exclude = ["crates/sp1der-fw"]
 [workspace.package]
 version = "0.0.0"
 edition = "2024"
+# 1.88: let chains and slice::as_chunks.
+rust-version = "1.88"
 license = "MIT"
 repository = "https://github.com/mwillfox/sp1der"
 # Nothing is published to crates.io before the v0.1 release (M5).

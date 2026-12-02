@@ -3,6 +3,7 @@ name = "sp1der"
 description = "SP1der command-line tool: decode EXI bus captures"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
