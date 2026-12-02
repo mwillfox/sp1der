@@ -16,6 +16,9 @@ use crate::error::{DecodeError, EncodeError};
 use crate::info::Signal;
 
 /// Record kind byte. Unknown values must be skipped, not rejected.
+///
+/// The body layout of a kind never changes: bodies have exact lengths and
+/// never grow. A record that needs more fields is a new kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RecordKind(pub u8);
 
@@ -219,7 +222,8 @@ impl OverflowRecord {
     }
 }
 
-/// Direction of a signal edge.
+/// Direction of a signal edge. A closed set: an edge is falling or rising,
+/// so no version adds values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Edge {
     /// High to low.
@@ -285,6 +289,10 @@ pub mod power_flags {
     /// The shunt reading saturated: the true current is at least the
     /// value given.
     pub const OVERRANGE: u8 = 0x01;
+    /// The timestamp is on the device clock (nanoseconds since the device
+    /// powered on), not capture time: the reading was taken outside a
+    /// capture.
+    pub const DEVICE_CLOCK: u8 = 0x02;
 }
 
 /// Body of a [`RecordKind::POWER`] record: one DUT power monitor reading.
@@ -293,9 +301,9 @@ pub mod power_flags {
 /// Treat values as lower bounds on peak current.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PowerRecord {
-    /// When the reading completed, in nanoseconds. Inside a capture this
-    /// counts from the trigger; outside one, from device power-on (see
-    /// "Timebase" in `docs/usb-protocol.md`).
+    /// When the reading completed, in nanoseconds: since the trigger inside
+    /// a capture, or since device power-on when
+    /// [`power_flags::DEVICE_CLOCK`] is set.
     pub timestamp_ns: u64,
     /// DUT supply current in microamperes. Negative means current flowing
     /// back into the supply.

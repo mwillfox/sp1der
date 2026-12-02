@@ -55,20 +55,20 @@ pub use bytes::{read_u16, read_u32, read_u64};
 pub use crc::crc32;
 pub use device::{
     Armed, AssemblyError, DeviceInfo, DeviceMessage, DeviceState, ErrorKind, ErrorReport,
-    FinishReason, Finished, MAX_PART_CHUNK, MAX_RECORD_BODY_IN_MESSAGE, PartProgress,
-    RecordAssembler, RecordPart, Refusal, Status, Triggered, VersionInfo, capability, device_type,
-    send_record,
+    FinishReason, Finished, MAX_PART_CHUNK, MAX_RECORD_BODY, MAX_RECORD_BODY_IN_MESSAGE,
+    PartProgress, RecordAssembler, RecordPart, Refusal, Status, Triggered, VersionInfo, capability,
+    device_type, send_record, send_record_frames,
 };
 pub use error::{DecodeError, EncodeError};
 pub use frame::{
     CRC_LEN, DELIMITER, FRAME_HEADER_LEN, Frame, FrameDecoder, FrameError, FrameHeader,
     MAX_FRAME_LEN, MAX_MESSAGE_LEN, MAX_PAYLOAD_LEN, Message, PROTOCOL_MAJOR, PROTOCOL_MINOR,
-    SeqTracker, encode_frame, encode_raw_frame,
+    SeqEvent, SeqTracker, encode_frame, encode_frame_in_place, encode_raw_frame,
 };
 pub use host::{
     ArgField, ArmConfig, BytePattern, CaptureMode, Direction, DutSafety, EdgeSelect, GetInfo,
-    HostMessage, MAX_PATTERN_LEN, ModeKind, PowerConfig, ProtocolLimits, RawParams, SelfTestConfig,
-    Trigger, host_type,
+    HostMessage, MAX_PATTERN_LEN, ModeKind, PowerConfig, ProtocolLimits, RawParams,
+    SELF_TEST_WATCH_MS, SelfTestConfig, Trigger, host_type,
 };
 pub use info::{FirmwareVersion, PinAssignment, PinMap, Signal};
 pub use record::{

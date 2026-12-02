@@ -179,6 +179,45 @@ pub fn encode_frame<M: Message + ?Sized>(
     finish_frame(header, &mut raw, payload_len, out)
 }
 
+/// Offset of the decoded frame inside the buffer of
+/// [`encode_frame_in_place`].
+const IN_PLACE_OFFSET: usize = cobs::in_place_offset(MAX_MESSAGE_LEN);
+
+/// Like [`encode_frame`], but with no internal buffer: the message is
+/// encoded inside `buf` and then COBS-stuffed in place. Use it on the
+/// firmware, where it keeps a send down to the one frame buffer.
+///
+/// Returns the number of bytes at the start of `buf` to send, delimiter
+/// included.
+pub fn encode_frame_in_place<M: Message + ?Sized>(
+    seq: u16,
+    msg: &M,
+    buf: &mut [u8; MAX_FRAME_LEN],
+) -> Result<usize, EncodeError> {
+    let start = IN_PLACE_OFFSET;
+    let payload_len = msg
+        .encode_payload(&mut buf[start + FRAME_HEADER_LEN..start + MAX_MESSAGE_LEN - CRC_LEN])
+        .map_err(|e| match e {
+            EncodeError::BufferTooSmall { needed, .. } => EncodeError::TooLong {
+                field: "message payload",
+                len: needed,
+                max: MAX_PAYLOAD_LEN,
+            },
+            e => e,
+        })?;
+    let raw = &mut buf[start..start + MAX_MESSAGE_LEN];
+    let mut w = Writer::new(&mut raw[..FRAME_HEADER_LEN]);
+    w.u8(PROTOCOL_MAJOR)?;
+    w.u8(msg.msg_type())?;
+    w.u16(seq)?;
+    let body_len = FRAME_HEADER_LEN + payload_len;
+    let crc = crc32(&raw[..body_len]);
+    raw[body_len..body_len + CRC_LEN].copy_from_slice(&crc.to_le_bytes());
+    let n = cobs::encode_in_place(buf, start, body_len + CRC_LEN)?;
+    buf[n] = DELIMITER;
+    Ok(n + 1)
+}
+
 /// Encode a frame from a raw header and payload. Use [`encode_frame`]
 /// for normal messages; this exists for tests and tools that need to
 /// produce frames of another version.
@@ -320,6 +359,19 @@ impl<const N: usize> FrameDecoder<N> {
     }
 }
 
+/// What [`SeqTracker::observe`] saw.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SeqEvent {
+    /// The first frame, or the one expected.
+    InOrder,
+    /// This many frames (1 to 32,768) were lost just before this one.
+    Missed(u16),
+    /// The frame is this many (1 to 32,767) behind the one expected: a
+    /// duplicate, a reordered frame, or a peer that restarted its counter.
+    /// Treat it as damage. The tracker continues from this frame.
+    Behind(u16),
+}
+
 /// Tracks the sequence numbers of received frames to detect lost frames.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SeqTracker {
@@ -332,15 +384,19 @@ impl SeqTracker {
         SeqTracker { next: None }
     }
 
-    /// Record a received frame. Returns how many frames were missed just
-    /// before it (0 when none were). The count is modulo 65,536.
-    pub fn observe(&mut self, seq: u16) -> u16 {
-        let missed = match self.next {
-            Some(next) => seq.wrapping_sub(next),
-            None => 0,
+    /// Record a received frame. A gap of up to 32,768 counts as lost
+    /// frames; a larger one means the frame is behind the expected one.
+    pub fn observe(&mut self, seq: u16) -> SeqEvent {
+        let event = match self.next {
+            None => SeqEvent::InOrder,
+            Some(next) => match seq.wrapping_sub(next) {
+                0 => SeqEvent::InOrder,
+                gap @ 1..=0x8000 => SeqEvent::Missed(gap),
+                _ => SeqEvent::Behind(next.wrapping_sub(seq)),
+            },
         };
         self.next = Some(seq.wrapping_add(1));
-        missed
+        event
     }
 
     /// Forget the last sequence number, for example after the device was

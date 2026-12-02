@@ -2,7 +2,9 @@
 
 use crate::bytes::{Reader, Writer};
 use crate::error::{DecodeError, EncodeError};
-use crate::frame::{Frame, MAX_PAYLOAD_LEN, Message, PROTOCOL_MAJOR};
+use crate::frame::{
+    Frame, MAX_FRAME_LEN, MAX_PAYLOAD_LEN, Message, PROTOCOL_MAJOR, encode_frame_in_place,
+};
 use crate::host::{ArgField, ModeKind};
 use crate::info::{FirmwareVersion, PinAssignment, PinMap};
 use crate::record::{RecordPrefix, RecordRef};
@@ -37,6 +39,12 @@ pub const MAX_RECORD_BODY_IN_MESSAGE: usize = MAX_PAYLOAD_LEN - RecordPrefix::LE
 /// Largest chunk in one [`RecordPart`].
 pub const MAX_PART_CHUNK: usize = MAX_PAYLOAD_LEN - RecordPart::HEADER_LEN;
 
+/// Largest record body the USB stream carries: 1 MiB. Devices never send a
+/// larger record (they truncate transactions and split raw sample blocks to
+/// fit), and hosts reject a record part that claims more, so a host can
+/// size its reassembly buffer from the first part safely.
+pub const MAX_RECORD_BODY: usize = 1 << 20;
+
 /// The device's state, as reported in [`Status`] and
 /// [`ErrorKind::Busy`]. Unknown values are kept.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -67,6 +75,10 @@ impl Refusal {
     /// Holding the DUT in reset was requested, but the device cannot drive
     /// or confirm the DUT RESET line. Detail: 0.
     pub const DUT_RESET_UNAVAILABLE: Refusal = Refusal(3);
+    /// SP1's 3.3 V supply is powered, so the board is in a console that is
+    /// on, even if its bus is idle. Detail: the sensed voltage in
+    /// millivolts. Reserved: needs SP1 3.3 V sensing on the board.
+    pub const CONSOLE_POWERED: Refusal = Refusal(4);
 }
 
 /// What went wrong, in an [`ErrorReport`].
@@ -227,9 +239,10 @@ pub struct VersionInfo<'a> {
 
 impl<'a> VersionInfo<'a> {
     /// Decode the version-stable prefix of a `DEVICE_INFO` payload of any
-    /// major version.
+    /// major version (it starts with `to_seq`, which this skips).
     pub fn decode(payload: &'a [u8]) -> Result<Self, DecodeError> {
         let mut r = Reader::new(payload);
+        r.u16()?;
         Self::read(&mut r)
     }
 
@@ -254,12 +267,18 @@ impl<'a> VersionInfo<'a> {
 /// Device description, the reply to [`HostMessage::GetInfo`](crate::HostMessage::GetInfo).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DeviceInfo<'a> {
+    /// The `seq` of the GetInfo command this answers (version-stable).
+    pub to_seq: u16,
     /// Protocol and firmware version (version-stable layout).
     pub version: VersionInfo<'a>,
     /// Board serial number (UTF-8, for example the RP2350's unique ID in
     /// hex), the same string as the USB serial number descriptor. Lets a
     /// host tell several analyzers apart. May be empty.
     pub serial: &'a str,
+    /// Hardware the firmware runs on (UTF-8), for example a board name and
+    /// revision such as `sp1der-v1.0`, or `pico2` for a bare Pico 2 bench
+    /// setup. May be empty.
+    pub hardware: &'a str,
     /// Analyzer system clock in hertz.
     pub sys_clock_hz: u32,
     /// Capture ring buffer size in bytes.
@@ -282,6 +301,8 @@ impl DeviceInfo<'_> {
     pub const MAX_FIRMWARE_LEN: usize = 255;
     /// Longest serial number the message can carry, in bytes.
     pub const MAX_SERIAL_LEN: usize = 255;
+    /// Longest hardware description the message can carry, in bytes.
+    pub const MAX_HARDWARE_LEN: usize = 255;
 
     /// Whether the device has every capability bit in `bits`.
     pub fn has(&self, bits: u32) -> bool {
@@ -293,6 +314,9 @@ impl DeviceInfo<'_> {
 /// [`HostMessage::GetStatus`](crate::HostMessage::GetStatus).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Status {
+    /// The `seq` of the GetStatus command this answers. Hosts match it, so
+    /// a late reply to an earlier GetStatus never skews a clock mapping.
+    pub to_seq: u16,
     /// What the device is doing.
     pub state: DeviceState,
     /// Whether DUT power sampling is on.
@@ -363,8 +387,9 @@ pub struct Finished {
     pub transactions: u32,
     /// Payload bytes recorded (DO plus DI, or raw samples).
     pub bytes: u64,
-    /// Transactions lost to overflow; 0 means none were lost. Each loss was
-    /// also reported by an overflow record.
+    /// Transactions lost to overflow, where the device knew the count.
+    /// Overflow records may carry an unknown count (0), so nothing was lost
+    /// only when [`overflows`](Self::overflows) is also 0.
     pub lost: u32,
     /// Overflow records sent.
     pub overflows: u32,
@@ -391,6 +416,13 @@ impl<'a> RecordPart<'a> {
     fn decode(payload: &'a [u8]) -> Result<Self, DecodeError> {
         let mut r = Reader::new(payload);
         let prefix = RecordPrefix::decode(r.bytes(RecordPrefix::LEN)?)?;
+        if prefix.body_len as usize > MAX_RECORD_BODY {
+            return Err(DecodeError::TooLong {
+                field: "record body",
+                len: prefix.body_len as usize,
+                max: MAX_RECORD_BODY,
+            });
+        }
         let offset = r.u32()?;
         let chunk = r.rest();
         if chunk.is_empty() {
@@ -424,15 +456,30 @@ impl<'a> RecordPart<'a> {
     }
 }
 
+fn check_record_len(record: &RecordRef<'_>) -> Result<RecordPrefix, EncodeError> {
+    let prefix = record.prefix()?;
+    if prefix.body_len as usize > MAX_RECORD_BODY {
+        return Err(EncodeError::TooLong {
+            field: "record body",
+            len: prefix.body_len as usize,
+            max: MAX_RECORD_BODY,
+        });
+    }
+    Ok(prefix)
+}
+
 /// Send a record as one [`DeviceMessage::Record`], or as
 /// [`DeviceMessage::RecordPart`]s if it is larger than
 /// [`MAX_RECORD_BODY_IN_MESSAGE`]. `send` is called once per message, in
-/// order.
+/// order. Records over [`MAX_RECORD_BODY`] are refused.
+///
+/// This copies each chunk into a stack buffer. The firmware should use
+/// [`send_record_frames`], which needs only one frame buffer.
 pub fn send_record<E: From<EncodeError>>(
     record: &RecordRef<'_>,
     mut send: impl FnMut(&DeviceMessage<'_>) -> Result<(), E>,
 ) -> Result<(), E> {
-    let prefix = record.prefix()?;
+    let prefix = check_record_len(record)?;
     let total = record.body_len();
     if total <= MAX_RECORD_BODY_IN_MESSAGE {
         return send(&DeviceMessage::Record(*record));
@@ -443,11 +490,71 @@ pub fn send_record<E: From<EncodeError>>(
         let n = record.copy_body(offset, &mut chunk);
         send(&DeviceMessage::RecordPart(RecordPart {
             prefix,
-            // `offset < total`, and `prefix()` checked `total` fits in u32.
+            // `offset < total <= MAX_RECORD_BODY`.
             offset: offset as u32,
             chunk: &chunk[..n],
         }))?;
         offset += n;
+    }
+    Ok(())
+}
+
+/// A record part encoded straight from the record, with no chunk buffer.
+struct PartOf<'r, 'a> {
+    record: &'r RecordRef<'a>,
+    prefix: RecordPrefix,
+    offset: usize,
+}
+
+impl Message for PartOf<'_, '_> {
+    fn msg_type(&self) -> u8 {
+        device_type::RECORD_PART
+    }
+
+    fn encode_payload(&self, out: &mut [u8]) -> Result<usize, EncodeError> {
+        let mut w = Writer::new(out);
+        w.bytes(&self.prefix.encode())?;
+        // `offset < body_len <= MAX_RECORD_BODY`.
+        w.u32(self.offset as u32)?;
+        let head = w.len();
+        let room = out.len().saturating_sub(head).min(MAX_PART_CHUNK);
+        let n = self
+            .record
+            .copy_body(self.offset, &mut out[head..head + room]);
+        Ok(head + n)
+    }
+}
+
+/// Encode a record as frames, one at a time, in `buf`, and hand each
+/// encoded frame to `send` (delimiter included). Frames get consecutive
+/// sequence numbers starting at `*seq`, which is advanced past them.
+///
+/// This is [`send_record`] for the firmware: it uses no buffer besides
+/// `buf`, so a send costs one frame buffer of stack or static memory.
+pub fn send_record_frames<E: From<EncodeError>>(
+    record: &RecordRef<'_>,
+    seq: &mut u16,
+    buf: &mut [u8; MAX_FRAME_LEN],
+    mut send: impl FnMut(&[u8]) -> Result<(), E>,
+) -> Result<(), E> {
+    let prefix = check_record_len(record)?;
+    let total = record.body_len();
+    if total <= MAX_RECORD_BODY_IN_MESSAGE {
+        let n = encode_frame_in_place(*seq, &DeviceMessage::Record(*record), buf)?;
+        *seq = seq.wrapping_add(1);
+        return send(&buf[..n]);
+    }
+    let mut offset = 0usize;
+    while offset < total {
+        let part = PartOf {
+            record,
+            prefix,
+            offset,
+        };
+        let n = encode_frame_in_place(*seq, &part, buf)?;
+        *seq = seq.wrapping_add(1);
+        send(&buf[..n])?;
+        offset += MAX_PART_CHUNK.min(total - offset);
     }
     Ok(())
 }
@@ -466,7 +573,8 @@ pub struct PartProgress {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AssemblyError {
     /// A part arrived that does not continue the record in progress (or no
-    /// record is in progress and the part is not a first part).
+    /// record is in progress and the part is not a first part), or its
+    /// frame does not directly follow the previous part's frame.
     UnexpectedPart {
         /// The record in progress and the offset expected next, if any.
         expected: Option<(RecordPrefix, u32)>,
@@ -481,6 +589,11 @@ pub enum AssemblyError {
         prefix: RecordPrefix,
         /// Bytes of it received.
         received: u32,
+    },
+    /// The part claims a record body over [`MAX_RECORD_BODY`].
+    TooLong {
+        /// The claimed body length.
+        body_len: u32,
     },
 }
 
@@ -498,21 +611,39 @@ impl core::fmt::Display for AssemblyError {
                 "record of kind {:#04x} interrupted after {received} of {} bytes",
                 prefix.kind.0, prefix.body_len
             ),
+            AssemblyError::TooLong { body_len } => write!(
+                f,
+                "record part claims a {body_len}-byte body, limit is {MAX_RECORD_BODY}"
+            ),
         }
     }
 }
 
 impl core::error::Error for AssemblyError {}
 
+#[derive(Debug, Clone, Copy)]
+struct InProgress {
+    prefix: RecordPrefix,
+    next_offset: u32,
+    last_seq: u16,
+}
+
 /// Checks that [`RecordPart`]s arrive complete and in order. It stores no
 /// data: the caller appends each chunk to its own buffer.
 ///
+/// The parts of one record travel in consecutive frames, so the assembler
+/// also checks the frame `seq`: a part from a later frame than expected
+/// means parts were lost, even if its offset happens to fit (for example
+/// the head of one record followed by the tail of another the same size).
+///
 /// On an error the assembler resets: drop the partial body, report the
 /// loss (as an overflow), and offer the same part again with
-/// [`push`](Self::push), which accepts it if it starts a new record.
+/// [`push`](Self::push), which accepts it if it starts a new record. Call
+/// [`reset`](Self::reset) on any other stream damage (a frame error, a
+/// `seq` gap, an undecodable frame).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RecordAssembler {
-    current: Option<(RecordPrefix, u32)>,
+    current: Option<InProgress>,
 }
 
 impl RecordAssembler {
@@ -526,15 +657,34 @@ impl RecordAssembler {
         self.current.is_some()
     }
 
-    /// Account for one part.
-    pub fn push(&mut self, part: &RecordPart<'_>) -> Result<PartProgress, AssemblyError> {
+    /// Drop the record in progress, if any. Returns its prefix and the
+    /// bytes received, so the caller can report the loss.
+    pub fn reset(&mut self) -> Option<(RecordPrefix, u32)> {
+        self.current.take().map(|c| (c.prefix, c.next_offset))
+    }
+
+    /// Account for one part, received in the frame with sequence number
+    /// `seq`.
+    pub fn push(&mut self, seq: u16, part: &RecordPart<'_>) -> Result<PartProgress, AssemblyError> {
+        if part.prefix.body_len as usize > MAX_RECORD_BODY {
+            self.current = None;
+            return Err(AssemblyError::TooLong {
+                body_len: part.prefix.body_len,
+            });
+        }
         let first = match self.current {
             None if part.is_first() => true,
-            Some((prefix, next)) if prefix == part.prefix && next == part.offset => false,
-            expected => {
+            Some(c)
+                if c.prefix == part.prefix
+                    && c.next_offset == part.offset
+                    && c.last_seq.wrapping_add(1) == seq =>
+            {
+                false
+            }
+            current => {
                 self.current = None;
                 return Err(AssemblyError::UnexpectedPart {
-                    expected,
+                    expected: current.map(|c| (c.prefix, c.next_offset)),
                     prefix: part.prefix,
                     offset: part.offset,
                 });
@@ -544,8 +694,12 @@ impl RecordAssembler {
         self.current = if last {
             None
         } else {
-            // `is_last` is false, so the end is below `body_len: u32`.
-            Some((part.prefix, part.offset + part.chunk.len() as u32))
+            Some(InProgress {
+                prefix: part.prefix,
+                // `is_last` is false, so the end is below `body_len: u32`.
+                next_offset: part.offset + part.chunk.len() as u32,
+                last_seq: seq,
+            })
         };
         Ok(PartProgress { first, last })
     }
@@ -553,7 +707,7 @@ impl RecordAssembler {
     /// Account for any message that is not a record part. Fails if it
     /// interrupts a record in progress (the assembler then resets).
     pub fn check_other(&mut self) -> Result<(), AssemblyError> {
-        match self.current.take() {
+        match self.reset() {
             None => Ok(()),
             Some((prefix, received)) => Err(AssemblyError::Interrupted { prefix, received }),
         }
@@ -594,6 +748,22 @@ pub enum DeviceMessage<'a> {
     },
 }
 
+/// A UTF-8 string with a 1-byte length prefix.
+fn read_str<'a>(r: &mut Reader<'a>) -> Result<&'a str, DecodeError> {
+    let len = usize::from(r.u8()?);
+    core::str::from_utf8(r.bytes(len)?).map_err(|_| DecodeError::InvalidUtf8)
+}
+
+fn write_str(w: &mut Writer<'_>, field: &'static str, s: &str) -> Result<(), EncodeError> {
+    let len = u8::try_from(s.len()).map_err(|_| EncodeError::TooLong {
+        field,
+        len: s.len(),
+        max: 255,
+    })?;
+    w.u8(len)?;
+    w.bytes(s.as_bytes())
+}
+
 fn bool_byte(field: &'static str, v: u8) -> Result<bool, DecodeError> {
     match v {
         0 => Ok(false),
@@ -627,10 +797,10 @@ impl<'a> DeviceMessage<'a> {
                 })
             }
             device_type::DEVICE_INFO => {
+                let to_seq = r.u16()?;
                 let version = VersionInfo::read(&mut r)?;
-                let serial_len = usize::from(r.u8()?);
-                let serial = core::str::from_utf8(r.bytes(serial_len)?)
-                    .map_err(|_| DecodeError::InvalidUtf8)?;
+                let serial = read_str(&mut r)?;
+                let hardware = read_str(&mut r)?;
                 let sys_clock_hz = r.u32()?;
                 let buffer_bytes = r.u32()?;
                 let max_message_len = r.u16()?;
@@ -639,8 +809,10 @@ impl<'a> DeviceMessage<'a> {
                 let pins = usize::from(r.u8()?);
                 let pin_map = PinMap::decode(r.bytes(pins * PinAssignment::LEN)?)?;
                 DeviceMessage::Info(DeviceInfo {
+                    to_seq,
                     version,
                     serial,
+                    hardware,
                     sys_clock_hz,
                     buffer_bytes,
                     max_message_len,
@@ -650,6 +822,7 @@ impl<'a> DeviceMessage<'a> {
                 })
             }
             device_type::STATUS => DeviceMessage::Status(Status {
+                to_seq: r.u16()?,
                 state: DeviceState(r.u8()?),
                 power_enabled: bool_byte("power enabled", r.u8()?)?,
                 device_time_ns: r.u64()?,
@@ -730,23 +903,18 @@ impl Message for DeviceMessage<'_> {
                     len: fw.len(),
                     max: DeviceInfo::MAX_FIRMWARE_LEN,
                 })?;
-                let serial_len =
-                    u8::try_from(i.serial.len()).map_err(|_| EncodeError::TooLong {
-                        field: "serial number",
-                        len: i.serial.len(),
-                        max: DeviceInfo::MAX_SERIAL_LEN,
-                    })?;
                 let pins = u8::try_from(i.pin_map.len()).map_err(|_| EncodeError::TooLong {
                     field: "pin map",
                     len: i.pin_map.len(),
                     max: DeviceInfo::MAX_PINS,
                 })?;
+                w.u16(i.to_seq)?;
                 w.u8(i.version.proto_major)?;
                 w.u8(i.version.proto_minor)?;
                 w.u8(fw_len)?;
                 w.bytes(fw)?;
-                w.u8(serial_len)?;
-                w.bytes(i.serial.as_bytes())?;
+                write_str(&mut w, "serial number", i.serial)?;
+                write_str(&mut w, "hardware", i.hardware)?;
                 w.u32(i.sys_clock_hz)?;
                 w.u32(i.buffer_bytes)?;
                 w.u16(i.max_message_len)?;
@@ -756,6 +924,7 @@ impl Message for DeviceMessage<'_> {
                 w.bytes(i.pin_map.as_bytes())?;
             }
             DeviceMessage::Status(s) => {
+                w.u16(s.to_seq)?;
                 w.u8(s.state.0)?;
                 w.u8(u8::from(s.power_enabled))?;
                 w.u64(s.device_time_ns)?;

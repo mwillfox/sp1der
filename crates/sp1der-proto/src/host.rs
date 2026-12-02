@@ -1,6 +1,7 @@
 //! Host-to-device messages: the command set.
 //!
-//! Every command gets exactly one reply that quotes its frame `seq`:
+//! Every command that reaches the device gets exactly one reply that
+//! quotes its frame `seq` in a `to_seq` field:
 //! [`Ack`](crate::DeviceMessage::Ack), [`Armed`](crate::DeviceMessage::Armed),
 //! [`Info`](crate::DeviceMessage::Info), [`Status`](crate::DeviceMessage::Status)
 //! or [`Error`](crate::DeviceMessage::Error).
@@ -53,6 +54,9 @@ impl ArgField {
     pub const POWER_PERIOD: ArgField = ArgField(9);
     /// The self-test transaction count is 0.
     pub const TRANSACTIONS: ArgField = ArgField(10);
+    /// [`ArmConfig::max_duration_ms`] is 0 in protocol mode, which would
+    /// let the capture run forever.
+    pub const MAX_DURATION: ArgField = ArgField(11);
 }
 
 /// First message a host sends: asks for [`DeviceInfo`](crate::DeviceInfo)
@@ -114,7 +118,8 @@ pub struct BytePattern {
     pub direction: Direction,
     /// Search window: the first `within` bytes of the transaction.
     pub within: u16,
-    /// Pattern length, `1..=MAX_PATTERN_LEN`.
+    /// Pattern length, `1..=MAX_PATTERN_LEN`. A decoded command may carry
+    /// another length; [`ArmConfig::validate`] rejects it.
     pub len: u8,
     /// Pattern bytes; only the first `len` are used.
     pub value: [u8; MAX_PATTERN_LEN],
@@ -160,6 +165,13 @@ impl BytePattern {
 }
 
 /// When a capture starts recording.
+///
+/// Nothing from before the trigger is recorded in protocol mode. A
+/// transaction already in progress when the trigger fires (its chip select
+/// fell, or its first clock edge came, before the trigger) is dropped: it
+/// is not recorded and not counted as lost. The CS falling and byte
+/// pattern triggers fire at the start of a transaction, so for them no
+/// transaction is cut.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Trigger {
     /// As soon as the capture is armed.
@@ -254,8 +266,9 @@ pub struct ArmConfig {
     /// Give up if the trigger has not fired within this many milliseconds.
     /// Must be at least 1: every arm has a timeout.
     pub trigger_timeout_ms: u32,
-    /// Stop recording this many milliseconds after the trigger; 0 means no
-    /// time limit.
+    /// Stop recording this many milliseconds after the trigger. Must be at
+    /// least 1 in protocol mode, so every capture ends; 0 means no time
+    /// limit, allowed only in raw mode (which ends after its samples).
     pub max_duration_ms: u32,
     /// When to start recording.
     pub trigger: Trigger,
@@ -272,6 +285,9 @@ impl ArmConfig {
         if self.trigger_timeout_ms == 0 {
             return Err(ArgField::TRIGGER_TIMEOUT);
         }
+        if matches!(self.mode, CaptureMode::Protocol(_)) && self.max_duration_ms == 0 {
+            return Err(ArgField::MAX_DURATION);
+        }
         if let Trigger::Pattern(p) = &self.trigger {
             if matches!(self.mode, CaptureMode::Raw(_)) {
                 return Err(ArgField::TRIGGER);
@@ -287,7 +303,11 @@ impl ArmConfig {
             if r.samples == 0 {
                 return Err(ArgField::SAMPLES);
             }
-            if r.pretrigger_samples > r.samples {
+            // An immediate trigger fires on arming, so there is no "before"
+            // to keep.
+            if r.pretrigger_samples > r.samples
+                || (r.pretrigger_samples > 0 && self.trigger == Trigger::Immediate)
+            {
                 return Err(ArgField::PRETRIGGER);
             }
             if r.channels == 0 {
@@ -313,12 +333,21 @@ pub enum DutSafety {
     HoldDutInReset = 1,
 }
 
+/// Shortest time the device watches CLK for EXI clock activity before it
+/// starts the self-test generator, in milliseconds.
+pub const SELF_TEST_WATCH_MS: u32 = 100;
+
 /// Parameters of a [`HostMessage::SelfTest`] command.
 ///
 /// Before enabling the generator, the device watches CLK for EXI clock
-/// activity and checks the DUT condition in `dut`. If either check fails it
-/// replies [`ErrorKind::SelfTestRefused`](crate::ErrorKind::SelfTestRefused)
-/// with the reason and never drives a line. Otherwise it arms a protocol
+/// activity for at least [`SELF_TEST_WATCH_MS`], checks SP1's 3.3 V supply
+/// where the board can sense it, and checks the DUT condition in `dut`. If
+/// any check fails it replies
+/// [`ErrorKind::SelfTestRefused`](crate::ErrorKind::SelfTestRefused) with
+/// the reason and never drives a line. The clock check cannot run once the
+/// generator drives CLK itself, and an idle console that is on shows no
+/// clock, so the host must also have the operator confirm the board is not
+/// in a console (AGENTS.md, hard rule 1). Otherwise it arms a protocol
 /// capture (trigger immediate), runs the generator, and streams the
 /// captured records like any capture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -460,15 +489,15 @@ fn decode_arm(r: &mut Reader<'_>) -> Result<ArmConfig, DecodeError> {
                 v => return Err(invalid("direction", v)),
             };
             let within = r.u16()?;
+            // Any length decodes, so a bad one is reported as
+            // `ArgField::PATTERN` by `validate`, not as a malformed message.
             let len = r.u8()?;
-            if len == 0 || usize::from(len) > MAX_PATTERN_LEN {
-                return Err(invalid("pattern length", len));
-            }
             let n = usize::from(len);
+            let keep = n.min(MAX_PATTERN_LEN);
             let mut value = [0u8; MAX_PATTERN_LEN];
             let mut mask = [0u8; MAX_PATTERN_LEN];
-            value[..n].copy_from_slice(r.bytes(n)?);
-            mask[..n].copy_from_slice(r.bytes(n)?);
+            value[..keep].copy_from_slice(&r.bytes(n)?[..keep]);
+            mask[..keep].copy_from_slice(&r.bytes(n)?[..keep]);
             Trigger::Pattern(BytePattern {
                 cs,
                 direction,

@@ -182,12 +182,14 @@ fn with_device_messages(mut f: impl FnMut(DeviceMessage<'_>)) {
     let (h, out, inp) = tx_body();
     let samples: Vec<u8> = (0..300).map(|i| i as u8).collect();
     let info = DeviceInfo {
+        to_seq: 0xBEEF,
         version: VersionInfo {
             proto_major: PROTOCOL_MAJOR,
             proto_minor: PROTOCOL_MINOR,
             firmware: FirmwareVersion(FW),
         },
         serial: "e66038b7134a3a2f",
+        hardware: "sp1der-v1.0",
         sys_clock_hz: 150_000_000,
         buffer_bytes: 400 * 1024,
         max_message_len: MAX_MESSAGE_LEN as u16,
@@ -206,10 +208,12 @@ fn with_device_messages(mut f: impl FnMut(DeviceMessage<'_>)) {
                 ..info.version
             },
             serial: "",
+            hardware: "",
             pin_map: PinMap::default(),
             ..info
         }),
         DeviceMessage::Status(Status {
+            to_seq: 65_535,
             state: DeviceState::CAPTURING,
             power_enabled: true,
             device_time_ns: u64::MAX,
@@ -219,6 +223,7 @@ fn with_device_messages(mut f: impl FnMut(DeviceMessage<'_>)) {
             overflows: 2,
         }),
         DeviceMessage::Status(Status {
+            to_seq: 0,
             state: DeviceState(200),
             power_enabled: false,
             device_time_ns: 0,
@@ -438,6 +443,7 @@ fn payloads_have_documented_sizes() {
     );
     assert_eq!(
         size(&DeviceMessage::Status(Status {
+            to_seq: 0,
             state: DeviceState::IDLE,
             power_enabled: false,
             device_time_ns: 0,
@@ -446,7 +452,7 @@ fn payloads_have_documented_sizes() {
             lost: 0,
             overflows: 0
         })),
-        26
+        28
     );
     assert_eq!(
         size(&DeviceMessage::Finished(Finished {
@@ -631,12 +637,14 @@ fn version_mismatch_is_rejected_cleanly() {
     // A device speaking a future major version.
     let mut info_payload = [0u8; 64];
     let info = DeviceMessage::Info(DeviceInfo {
+        to_seq: 0,
         version: VersionInfo {
             proto_major: PROTOCOL_MAJOR + 1,
             proto_minor: 0,
             firmware: FirmwareVersion("9.0.0"),
         },
         serial: "",
+        hardware: "",
         sys_clock_hz: 1,
         buffer_bytes: 1,
         max_message_len: 64,
@@ -646,7 +654,7 @@ fn version_mismatch_is_rejected_cleanly() {
     });
     let n = info.encode_payload(&mut info_payload).unwrap();
     // Pretend the rest of the payload changed shape in that version.
-    let mut future = info_payload[..3 + 5].to_vec();
+    let mut future = info_payload[..2 + 3 + 5].to_vec();
     future.extend_from_slice(&[0xEE; 3]);
     let mut wire = [0u8; MAX_FRAME_LEN];
     let len = encode_raw_frame(
@@ -747,14 +755,20 @@ fn unknown_types_and_invalid_values() {
         HostMessage::decode(host_type::SET_POWER, &[2, 0, 0, 0, 0]),
         Err(DecodeError::InvalidValue { .. })
     ));
-    // Pattern length 0 and 9 are invalid.
-    for len in [0u8, 9] {
-        let mut p = vec![0u8, 1, 0, 0, 0, 0, 0, 0, 0, 2, 2, 0, 8, 0, len];
-        p.extend([0u8; 40]);
-        assert!(matches!(
-            HostMessage::decode(host_type::ARM, &p),
-            Err(DecodeError::InvalidValue { .. })
-        ));
+    // Pattern lengths 0, 9 and 255 decode, then fail validation with the
+    // PATTERN field (an InvalidArgument reply, not Malformed).
+    for len in [0u8, 9, 255] {
+        let mut p = vec![0u8, 1, 0, 0, 0, 1, 0, 0, 0, 2, 2, 0, 8, 0, len];
+        p.extend(vec![0u8; 2 * usize::from(len) + 12]);
+        let Ok(HostMessage::Arm(a)) = HostMessage::decode(host_type::ARM, &p) else {
+            panic!("pattern length {len} did not decode");
+        };
+        assert_eq!(a.validate(), Err(ArgField::PATTERN), "len {len}");
+        // Cut short inside the pattern: truncated.
+        let cut = 15 + usize::from(len);
+        if len > 0 {
+            assert!(HostMessage::decode(host_type::ARM, &p[..cut]).is_err());
+        }
     }
     // Unknown mode and trigger.
     assert!(HostMessage::decode(host_type::ARM, &[2, 1, 0, 0, 0, 0, 0, 0, 0, 0]).is_err());
@@ -799,9 +813,9 @@ fn unknown_types_and_invalid_values() {
     assert!(DeviceMessage::decode(device_type::RECORD_PART, &p).is_ok());
     p.push(3);
     assert!(DeviceMessage::decode(device_type::RECORD_PART, &p).is_err());
-    // Device info pin count larger than what follows (empty firmware and
-    // serial).
-    let mut p = vec![1, 0, 0, 0];
+    // Device info pin count larger than what follows (to_seq, version 1.0,
+    // empty firmware, serial and hardware).
+    let mut p = vec![0, 0, 1, 0, 0, 0, 0];
     p.extend([0u8; 18]);
     p.push(3);
     p.extend([0u8; 5]);
@@ -809,15 +823,15 @@ fn unknown_types_and_invalid_values() {
     p.push(0);
     assert!(DeviceMessage::decode(device_type::DEVICE_INFO, &p).is_ok());
     // Serial number that is not UTF-8.
-    p[3] = 1;
-    p.insert(4, 0xFF);
+    p[5] = 1;
+    p.insert(6, 0xFF);
     assert_eq!(
         DeviceMessage::decode(device_type::DEVICE_INFO, &p),
         Err(DecodeError::InvalidUtf8)
     );
     // Firmware version that is not UTF-8.
     assert_eq!(
-        VersionInfo::decode(&[1, 0, 1, 0xFF]),
+        VersionInfo::decode(&[0, 0, 1, 0, 1, 0xFF]),
         Err(DecodeError::InvalidUtf8)
     );
 }
@@ -969,10 +983,10 @@ fn large_records_split_and_reassemble() {
     let mut tracker = SeqTracker::new();
     decode_all(&wire, |ev| {
         let frame = ev.unwrap();
-        assert_eq!(tracker.observe(frame.header.seq), 0);
+        assert_eq!(tracker.observe(frame.header.seq), SeqEvent::InOrder);
         match DeviceMessage::from_frame(&frame).unwrap() {
             DeviceMessage::RecordPart(p) => {
-                let progress = asm.push(&p).unwrap();
+                let progress = asm.push(frame.header.seq, &p).unwrap();
                 if progress.first {
                     body.clear();
                 }
@@ -1065,7 +1079,7 @@ fn assembler_detects_lost_and_interrupted_parts() {
     };
     let mut asm = RecordAssembler::new();
     assert_eq!(
-        asm.push(&part(0, 10)),
+        asm.push(1, &part(0, 10)),
         Ok(PartProgress {
             first: true,
             last: false
@@ -1073,7 +1087,7 @@ fn assembler_detects_lost_and_interrupted_parts() {
     );
     // Part at 10..20 lost.
     assert!(matches!(
-        asm.push(&part(20, 10)),
+        asm.push(3, &part(20, 10)),
         Err(AssemblyError::UnexpectedPart {
             expected: Some((_, 10)),
             offset: 20,
@@ -1082,11 +1096,11 @@ fn assembler_detects_lost_and_interrupted_parts() {
     ));
     assert!(!asm.in_progress());
     // A continuation part with nothing in progress.
-    assert!(asm.push(&part(20, 10)).is_err());
+    assert!(asm.push(4, &part(20, 10)).is_err());
     // A new record starts cleanly after the error.
-    assert!(asm.push(&part(0, 10)).unwrap().first);
+    assert!(asm.push(5, &part(0, 10)).unwrap().first);
     assert_eq!(
-        asm.push(&part(10, 20)),
+        asm.push(6, &part(10, 20)),
         Ok(PartProgress {
             first: false,
             last: true
@@ -1094,7 +1108,7 @@ fn assembler_detects_lost_and_interrupted_parts() {
     );
     assert_eq!(asm.check_other(), Ok(()));
     // Another message in the middle of a record.
-    asm.push(&part(0, 10)).unwrap();
+    asm.push(7, &part(0, 10)).unwrap();
     assert_eq!(
         asm.check_other(),
         Err(AssemblyError::Interrupted {
@@ -1103,7 +1117,7 @@ fn assembler_detects_lost_and_interrupted_parts() {
         })
     );
     // A different record in the middle of one.
-    asm.push(&part(0, 10)).unwrap();
+    asm.push(65_535, &part(0, 10)).unwrap();
     let other = RecordPart {
         prefix: RecordPrefix {
             kind: RecordKind::TRANSACTION,
@@ -1112,31 +1126,102 @@ fn assembler_detects_lost_and_interrupted_parts() {
         offset: 10,
         chunk: &[0; 5],
     };
-    assert!(asm.push(&other).is_err());
+    assert!(asm.push(0, &other).is_err());
+    // The offset fits, but frames were lost between the parts: the head of
+    // one record and the tail of another of the same kind and size.
+    asm.push(65_535, &part(0, 10)).unwrap();
+    assert!(matches!(
+        asm.push(1, &part(10, 20)),
+        Err(AssemblyError::UnexpectedPart { .. })
+    ));
+    // Sequence numbers wrap within a record.
+    asm.push(65_535, &part(0, 10)).unwrap();
+    assert!(asm.push(0, &part(10, 20)).unwrap().last);
+    // reset drops the record in progress.
+    asm.push(9, &part(0, 10)).unwrap();
+    assert_eq!(asm.reset(), Some((prefix, 10)));
+    assert_eq!(asm.reset(), None);
+    // A part claiming an oversized record is refused.
+    let huge = RecordPart {
+        prefix: RecordPrefix {
+            kind: RecordKind::RAW,
+            body_len: u32::MAX,
+        },
+        offset: 0,
+        chunk: &[0; 5],
+    };
+    assert_eq!(
+        asm.push(10, &huge),
+        Err(AssemblyError::TooLong { body_len: u32::MAX })
+    );
+    let mut payload = huge.prefix.encode().to_vec();
+    payload.extend(0u32.to_le_bytes());
+    payload.push(1);
+    assert!(matches!(
+        DeviceMessage::decode(device_type::RECORD_PART, &payload),
+        Err(DecodeError::TooLong { .. })
+    ));
 }
 
 #[test]
 fn seq_tracker_counts_gaps_and_wraps() {
     let mut t = SeqTracker::new();
-    assert_eq!(t.observe(65_534), 0);
-    assert_eq!(t.observe(65_535), 0);
-    assert_eq!(t.observe(0), 0);
-    assert_eq!(t.observe(3), 2);
+    assert_eq!(t.observe(65_534), SeqEvent::InOrder);
+    assert_eq!(t.observe(65_535), SeqEvent::InOrder);
+    assert_eq!(t.observe(0), SeqEvent::InOrder);
+    assert_eq!(t.observe(3), SeqEvent::Missed(2));
+    // A duplicate is behind, not 65,535 frames lost.
+    assert_eq!(t.observe(3), SeqEvent::Behind(1));
+    assert_eq!(t.observe(4), SeqEvent::InOrder);
+    // The largest gap counted as loss, and one more.
+    assert_eq!(
+        t.observe(4u16.wrapping_add(0x8001)),
+        SeqEvent::Missed(0x8000)
+    );
     t.reset();
-    assert_eq!(t.observe(100), 0);
+    assert_eq!(t.observe(100), SeqEvent::InOrder);
+    assert_eq!(
+        t.observe(100u16.wrapping_add(0x8002)),
+        SeqEvent::Behind(0x7FFF)
+    );
+    t.reset();
+    assert_eq!(t.observe(100), SeqEvent::InOrder);
 }
 
 #[test]
 fn validation_rejects_bad_arguments() {
     let base = ArmConfig {
         trigger_timeout_ms: 1000,
-        max_duration_ms: 0,
+        max_duration_ms: 1,
         trigger: Trigger::Immediate,
         mode: CaptureMode::Protocol(ProtocolLimits::default()),
     };
     assert_eq!(base.validate(), Ok(()));
     let raw = all_modes()[2];
     let check = |c: ArmConfig, field| assert_eq!(c.validate(), Err(field), "{c:?}");
+    // A protocol capture must have a time limit; a raw one ends by itself.
+    check(
+        ArmConfig {
+            max_duration_ms: 0,
+            ..base
+        },
+        ArgField::MAX_DURATION,
+    );
+    let raw_cs = ArmConfig {
+        max_duration_ms: 0,
+        trigger: Trigger::CsFalling { cs: ChipSelect(0) },
+        mode: raw,
+        ..base
+    };
+    assert_eq!(raw_cs.validate(), Ok(()));
+    // Pre-trigger samples need a trigger that is not immediate.
+    check(
+        ArmConfig {
+            trigger: Trigger::Immediate,
+            ..raw_cs
+        },
+        ArgField::PRETRIGGER,
+    );
     check(
         ArmConfig {
             trigger_timeout_ms: 0,
@@ -1183,7 +1268,7 @@ fn validation_rejects_bad_arguments() {
         check(
             ArmConfig {
                 mode: CaptureMode::Raw(bad),
-                ..base
+                ..raw_cs
             },
             field,
         );
@@ -1260,12 +1345,14 @@ fn capture_interface_is_distinct_from_cmsis_dap() {
 #[test]
 fn device_info_capabilities() {
     let info = DeviceInfo {
+        to_seq: 1,
         version: VersionInfo {
             proto_major: PROTOCOL_MAJOR,
             proto_minor: PROTOCOL_MINOR,
             firmware: FirmwareVersion("0.1.0"),
         },
         serial: "0001",
+        hardware: "pico2",
         sys_clock_hz: 150_000_000,
         buffer_bytes: 400 * 1024,
         max_message_len: MAX_MESSAGE_LEN as u16,
@@ -1289,4 +1376,154 @@ fn device_info_capabilities() {
         seen = true;
     });
     assert!(seen);
+}
+
+#[test]
+fn in_place_encoding_matches_encode_frame() {
+    let check = |seq: u16, m: &dyn Message| {
+        let expect = frame_bytes(seq, m);
+        let mut buf = [0u8; MAX_FRAME_LEN];
+        let n = encode_frame_in_place(seq, m, &mut buf).unwrap();
+        assert_eq!(&buf[..n], &expect[..]);
+    };
+    for (i, m) in all_host_messages().iter().enumerate() {
+        check(i as u16, m);
+    }
+    let mut i = 0u16;
+    with_device_messages(|m| {
+        check(i, &m);
+        i = i.wrapping_add(1);
+    });
+    // Worst-case COBS overhead: a full payload with no zero bytes.
+    let body = vec![0xA5u8; MAX_RECORD_BODY_IN_MESSAGE - TransactionHeader::LEN];
+    let full = DeviceMessage::Record(RecordRef::Transaction {
+        header: TransactionHeader {
+            timestamp_ns: u64::MAX,
+            clock_hz: u32::MAX,
+            cs: ChipSelect(1),
+            flags: 0xFF,
+            out_len: 0,
+            in_len: 0,
+        },
+        out: &body,
+        inp: &[],
+    });
+    check(0xFFFF, &full);
+    // And random payloads.
+    let mut rng = Rng(0x5eed_1234_abcd_0001);
+    for _ in 0..200 {
+        let n = rng.below(MAX_PAYLOAD_LEN + 1);
+        let payload = rng.bytes(n);
+        let mut a = [0u8; MAX_FRAME_LEN];
+        let mut b = [0u8; MAX_FRAME_LEN];
+        let unknown = DeviceMessage::Unknown {
+            msg_type: 0xEE,
+            payload: &payload,
+        };
+        let na = encode_frame(1, &unknown, &mut a).unwrap();
+        let nb = encode_frame_in_place(1, &unknown, &mut b).unwrap();
+        assert_eq!(&a[..na], &b[..nb]);
+    }
+}
+
+#[test]
+fn cobs_in_place_matches_cobs_encode() {
+    let mut rng = Rng(77);
+    for len in [0usize, 1, 253, 254, 255, 508, 509, 2048] {
+        for zeros in [false, true] {
+            let input: Vec<u8> = (0..len)
+                .map(|_| {
+                    let b = rng.next() as u8;
+                    if zeros || b != 0 { b } else { 1 }
+                })
+                .collect();
+            let mut expect = vec![0u8; cobs::max_encoded_len(len)];
+            let n = cobs::encode(&input, &mut expect).unwrap();
+            let off = cobs::in_place_offset(len);
+            let mut buf = vec![0u8; off + len];
+            buf[off..].copy_from_slice(&input);
+            assert_eq!(cobs::encode_in_place(&mut buf, off, len), Ok(n));
+            assert_eq!(&buf[..n], &expect[..n]);
+            if off > 0 && len > 0 {
+                let mut short = vec![0u8; off - 1 + len];
+                assert!(cobs::encode_in_place(&mut short, off - 1, len).is_err());
+            }
+        }
+    }
+}
+
+#[test]
+fn send_record_frames_matches_send_record() {
+    let samples: Vec<u8> = (0..5000u32).map(|i| (i * 7) as u8).collect();
+    let records = [
+        RecordRef::Raw {
+            header: RawHeader {
+                first_sample: -100,
+                sample_rate_hz: 1_000_000,
+                channels: 0x1F,
+            },
+            samples: &samples,
+        },
+        RecordRef::Raw {
+            header: RawHeader {
+                first_sample: 0,
+                sample_rate_hz: 1,
+                channels: 1,
+            },
+            samples: &samples[..MAX_RECORD_BODY_IN_MESSAGE - RawHeader::LEN],
+        },
+        RecordRef::Power(PowerRecord {
+            timestamp_ns: 9,
+            current_ua: 1,
+            bus_mv: 2,
+            flags: power_flags::DEVICE_CLOCK,
+        }),
+    ];
+    for record in records {
+        let mut expect = Vec::new();
+        let mut seq = 65_534u16;
+        send_record(&record, |m| -> Result<(), EncodeError> {
+            expect.extend(frame_bytes(seq, m));
+            seq = seq.wrapping_add(1);
+            Ok(())
+        })
+        .unwrap();
+        let mut got = Vec::new();
+        let mut seq2 = 65_534u16;
+        let mut buf = [0u8; MAX_FRAME_LEN];
+        send_record_frames(
+            &record,
+            &mut seq2,
+            &mut buf,
+            |f| -> Result<(), EncodeError> {
+                got.extend_from_slice(f);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(got, expect);
+        assert_eq!(seq2, seq);
+    }
+    // Records over the limit are refused by both.
+    let big = vec![0u8; MAX_RECORD_BODY];
+    let too_big = RecordRef::Raw {
+        header: RawHeader {
+            first_sample: 0,
+            sample_rate_hz: 1,
+            channels: 1,
+        },
+        samples: &big,
+    };
+    assert!(send_record(&too_big, |_| -> Result<(), EncodeError> { Ok(()) }).is_err());
+    let mut seq = 0;
+    let mut buf = [0u8; MAX_FRAME_LEN];
+    assert!(
+        send_record_frames(
+            &too_big,
+            &mut seq,
+            &mut buf,
+            |_| -> Result<(), EncodeError> { Ok(()) }
+        )
+        .is_err()
+    );
 }

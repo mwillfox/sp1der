@@ -50,6 +50,52 @@ pub fn encode(input: &[u8], out: &mut [u8]) -> Result<usize, EncodeError> {
     Ok(pos)
 }
 
+/// Space to leave in front of `len` input bytes for [`encode_in_place`].
+pub const fn in_place_offset(len: usize) -> usize {
+    max_encoded_len(len) - len
+}
+
+/// COBS-encode `buf[offset..offset + len]` into the front of `buf`,
+/// returning the encoded length. Needs no second buffer.
+///
+/// `offset` must be at least [`in_place_offset`]`(len)`: the encoder then
+/// never writes over input it has not read yet.
+pub fn encode_in_place(buf: &mut [u8], offset: usize, len: usize) -> Result<usize, EncodeError> {
+    let offset_ok = offset >= in_place_offset(len);
+    let needed = offset.max(in_place_offset(len)).saturating_add(len);
+    if !offset_ok || buf.len() < needed {
+        return Err(EncodeError::BufferTooSmall {
+            needed,
+            available: buf.len(),
+        });
+    }
+    let mut code_pos = 0;
+    let mut pos = 1;
+    let mut code = 1u8;
+    for i in 0..len {
+        // Read before writing: `pos <= offset + i` here.
+        let b = buf[offset + i];
+        if b == 0 {
+            buf[code_pos] = code;
+            code_pos = pos;
+            pos += 1;
+            code = 1;
+        } else {
+            buf[pos] = b;
+            pos += 1;
+            code += 1;
+            if code == 0xFF {
+                buf[code_pos] = code;
+                code_pos = pos;
+                pos += 1;
+                code = 1;
+            }
+        }
+    }
+    buf[code_pos] = code;
+    Ok(pos)
+}
+
 /// Errors from [`decode`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CobsError {
