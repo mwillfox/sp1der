@@ -13,7 +13,7 @@ Thanks for your interest. SP1der is developed by a human maintainer working with
 4. **One PR per issue.**
    - **Title:** must be a conventional commit (for example `feat(core): add .sp1cap reader and writer`), because it becomes the commit message on `main`.
    - **Body:** start with `Closes #N`.
-   - **Checks:** CI checks the title, and runs `cargo fmt`, `clippy`, `doc`, the tests, the WASM and `no_std` builds, and an MSRV check. Run the commands in [AGENTS.md](AGENTS.md#build-and-test) locally first.
+   - **Checks:** CI checks the title (type and, if present, scope must be from the lists above), and runs `cargo fmt`, `clippy`, `doc`, the tests, the WASM and `no_std` builds, and an MSRV check. Run the commands in [AGENTS.md](AGENTS.md#build-and-test) locally first.
 5. **Review.** Each PR gets one review round: findings are raised, fixed (or declined with a reason), and checked. Then it's ready for the maintainer.
 6. **Merging.** The maintainer squash-merges to `main`. The squash commit uses the PR title and body.
 
