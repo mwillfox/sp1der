@@ -376,3 +376,29 @@ fn closed_stdout_fails_and_keeps_no_file() {
     assert!(stderr(&run).contains("broken pipe"), "{}", stderr(&run));
     assert!(!out.0.exists());
 }
+
+#[test]
+fn output_must_not_be_the_replay_input_or_a_directory() {
+    let out = TempOut::new("same-file");
+    std::fs::copy(fixture("synthetic-basic.sp1cap"), &out.0).unwrap();
+    let before = std::fs::read(&out.0).unwrap();
+    let run = sp1der(&[
+        "capture",
+        "--sim-replay",
+        out.s(),
+        "-o",
+        out.s(),
+        "--trigger",
+        "cs9",
+        "--timeout",
+        "1s",
+    ]);
+    assert_eq!(run.status.code(), Some(2), "{}", stderr(&run));
+    assert!(stderr(&run).contains("is the --sim-replay input"));
+    assert_eq!(std::fs::read(&out.0).unwrap(), before);
+
+    let dir = std::env::temp_dir();
+    let run = sp1der(&["capture", "--sim", "-o", dir.to_str().unwrap()]);
+    assert_eq!(run.status.code(), Some(2), "{}", stderr(&run));
+    assert!(stderr(&run).contains("is a directory"));
+}

@@ -257,7 +257,8 @@ pub struct CaptureArgs {
 
     /// Output .sp1cap file. Written only if the trigger fires. An existing
     /// file is removed once the device is armed, so after the run FILE
-    /// exists only if this run wrote it.
+    /// exists only if this run wrote it. Must not be a directory or the
+    /// --sim-replay input.
     #[arg(short, long, value_name = "FILE")]
     output: PathBuf,
 
@@ -535,12 +536,40 @@ impl OutputFile<'_> {
     }
 }
 
+/// Exit status for a usage error, as clap uses.
+const EXIT_USAGE: u8 = 2;
+
+/// Reject an `-o` that is a directory or the `--sim-replay` input, before
+/// anything is armed or removed: a run removes an existing `-o` file.
+fn check_output(args: &CaptureArgs) -> Result<(), String> {
+    let out = &args.output;
+    if out.is_dir() {
+        return Err(format!("-o {}: is a directory", out.display()));
+    }
+    if let Some(input) = &args.device.sim_replay
+        && out.exists()
+        && let (Ok(a), Ok(b)) = (out.canonicalize(), input.canonicalize())
+        && a == b
+    {
+        return Err(format!(
+            "-o {} is the --sim-replay input; choose another output file",
+            out.display()
+        ));
+    }
+    Ok(())
+}
+
 /// `sp1der capture`.
 ///
 /// On any failure after arming (a device error, a host-side deadline, a
 /// write error, or stdout closing), the device is aborted (bounded), an
-/// unfinished output file is removed, and the exit status is 1.
+/// unfinished output file is removed, and the exit status is 1. A file
+/// already finished (stdout closing during the summary) is kept.
 pub fn run_capture(args: &CaptureArgs) -> ExitCode {
+    if let Err(e) = check_output(args) {
+        eprintln!("error: {e}");
+        return ExitCode::from(EXIT_USAGE);
+    }
     let mut dev = match open_device(&args.device) {
         Ok(d) => d,
         Err(e) => {

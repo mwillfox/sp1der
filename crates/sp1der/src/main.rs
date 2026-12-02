@@ -41,7 +41,8 @@ enum Command {
     /// Prints the operator action (the physical step a human must take),
     /// progress lines, and a bounded summary with a short decoded preview.
     /// Exit status: 0 complete (overflow is reported as a warning), 1 error
-    /// (including stdout closing mid-capture: the device is aborted and no
+    /// (including stdout closing: during the capture the device is aborted
+    /// and the unfinished file removed; during the summary the finished
     /// file is kept), 2 usage error, 3 trigger timeout (no file written), 4
     /// stream broke off (the file holds the records received before the
     /// break).
