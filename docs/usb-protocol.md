@@ -78,26 +78,46 @@ The host must never treat a damaged stream as complete. It has these checks, in 
 | Failure | How the host sees it |
 | --- | --- |
 | Corrupt or partial frame | `FrameDecoder` returns a `FrameError` (too long, broken COBS, too short, CRC mismatch). |
-| Lost frame | A gap in `seq`, counted by `SeqTracker::observe`. |
-| Record split across parts lost or interleaved | `RecordAssembler` returns an `AssemblyError`. |
+| Lost frame | `SeqTracker::observe` returns `Missed(n)`: a gap of 1 to 32,768 frames. |
+| Duplicate, reordered or restarted frame | `SeqTracker::observe` returns `Behind(n)`: the `seq` is up to 32,767 behind the expected one. |
+| Frame with a good CRC that doesn't decode | `DeviceMessage::from_frame` returns a `DecodeError`. |
+| Record parts lost, interleaved or oversized | `RecordAssembler::push` returns an `AssemblyError`. |
 | Capture data the device could not buffer | [Overflow records](#kind-0x02-overflow), and the `lost` and `overflows` counts in `Status` and `Finished`. |
 | Device unplugged, reset or hung | USB transfer errors, a reply that misses the host's timeout, or `Finished` never arriving (host code). |
 
-- Each direction numbers its frames with `seq`, wrapping at 65,536. A gap means frames were lost between device and host, for example a dropped transfer. A frame error is also lost data, because the bad bytes may have been a whole message.
-- After any of the first three failures during a capture, the host must mark the capture as damaged: write an overflow record (lost count 0, meaning unknown) at that point in the file, and report it. It never drops the damage silently.
-- A device restart resets its `seq`. A host that reconnects calls `FrameDecoder::reset` and `SeqTracker::reset`, and starts again with `GetInfo`.
-- Liveness: the stream can be quiet for a long time while a capture waits for its trigger. The host bounds every wait by the arm's trigger timeout plus the max duration plus a margin, and may poll with `GetStatus` (which always gets a reply) to check the device is alive. A wait never hangs (hard rule 6).
+Rules for the host:
+
+- Every failure in the table except device overflow (which the device already reports) is **damage**. A frame error is lost data, because the bad bytes may have been a whole message.
+- On any damage, call `RecordAssembler::reset` (the record in progress is lost), and, during a capture, write an overflow record into the capture at that point and report it. Its lost count is 0 (unknown). Its timestamp is the timestamp of the last record received, or 0 if none was. The host never drops damage silently.
+- The parts of one record travel in consecutive frames. `RecordAssembler::push` takes each part's frame `seq` and refuses a part that doesn't directly follow the previous one, so the head of one record and the tail of another are never spliced together, even when their offsets fit.
+- A part may not claim a body over `MAX_RECORD_BODY` (1 MiB), so a host can size its reassembly buffer from the first part safely.
+
+**Opening the device.** The device may still be streaming from an earlier session. The host:
+
+1. sends a lone `0x00`, calls `FrameDecoder::reset`, `SeqTracker::reset` and `RecordAssembler::reset`;
+2. sends `GetInfo` and drops every message until the `DeviceInfo` whose `to_seq` matches;
+3. sends `GetStatus`; if the state isn't idle, sends `Abort` and drops messages until `Finished`.
+
+A device restart also resets the device's `seq`; the host sees `Behind` or a large `Missed` and opens the device again.
+
+**Lost commands.** A command whose frame is lost or damaged on the way to the device gets no reply. The host times out (hard rule 6). It may resend an idempotent command (`GetInfo`, `GetStatus`, `SetPower`, `Abort`) with a new `seq`. Before resending `Arm` or `SelfTest`, it sends `GetStatus` first: if the device is already armed, the first command arrived and only the reply was lost. Replies are matched by `to_seq`, so a late reply to an earlier command is never taken for the reply to a newer one.
+
+**Liveness.** The stream can be quiet for a long time while a capture waits for its trigger. The host bounds every wait by the arm's trigger timeout plus its max duration plus a margin, and may poll with `GetStatus` (which always gets a reply) to check the device is alive. A wait never hangs (hard rule 6).
 
 ## Versioning
 
 The protocol version is `major.minor`, currently **1.0** (`PROTOCOL_MAJOR`, `PROTOCOL_MINOR`).
 
-- **Minor** bump: new message types, record kinds, error codes, refusal reasons, flag bits, or fields appended to the end of a payload. Receivers skip unknown device message types and unknown record kinds, keep unknown enum values, and ignore trailing payload bytes after the fields they know.
+- **Minor** bump: new message types, record kinds, error codes, refusal reasons, device states, finish reasons, capability and flag bits, argument field ids, or fields appended to the end of a message payload. Receivers skip unknown device message types and unknown record kinds, keep unknown values of those open sets, and ignore trailing payload bytes after the fields they know.
+- **Closed sets**, which never grow within a major version: edge direction (falling, rising), the boolean fields (power enabled, error flags bit 0), and the enum values in commands (capture mode, trigger kind, pattern direction, INT edge, DUT safety). A device answers an unknown command value with `Malformed`. `Armed` reports only a mode the host asked for, so a host never sees a mode it doesn't know.
+- **Record bodies** have exact lengths and never grow. A record that needs another field is a new kind.
 - **Major** bump: anything else.
 - **Version-stable parts**, the same in every major version:
-  - the frame layout above;
+  - the frame layout above, so any host can read the major version in any frame header;
   - `GetInfo` (`0x01`) and its payload;
-  - the first three fields of `DeviceInfo` (`0x82`): major, minor, firmware version.
+  - the first four fields of `DeviceInfo` (`0x82`): `to_seq`, major, minor, firmware version.
+
+Across major versions, nothing else can be read: not other payloads, and not record bodies. The `Error` `IncompatibleVersion` a device sends is in its own major version; its frame header already says which.
 
 ### Negotiation
 
@@ -106,11 +126,11 @@ The protocol version is `major.minor`, currently **1.0** (`PROTOCOL_MAJOR`, `PRO
 3. The host checks the device's major. If it differs from its own, the host stops and reports both versions and the firmware version, for example "firmware 0.3.0 speaks protocol 2.0; this sp1der speaks 1.x". It can read these even when it cannot parse the rest of `DeviceInfo`.
 4. Minor differences are fine. A host can check the device's minor version before using a command that a newer minor added.
 
-The device refuses every other command whose frame has a different major, with error `IncompatibleVersion`. The host refuses every device frame with a different major, except that it reads the version-stable prefix of `DeviceInfo` to report it.
+The device refuses every other command whose frame has a different major, with error `IncompatibleVersion`. The host refuses every device frame with a different major, except that it reads the version-stable prefix of `DeviceInfo` (`VersionInfo::decode`) to report it.
 
 ## Requests and replies
 
-Every command gets exactly one reply, which quotes the command's `seq` in `to_seq`:
+Every command that reaches the device gets exactly one reply, which quotes the command's frame `seq` in its `to_seq` field (in `Error`, when flags bit 0 is set):
 
 | Command | Success reply | Failure reply |
 | --- | --- | --- |
@@ -135,9 +155,10 @@ Rules:
 1. Every record sent between `Triggered` and `Finished` carries capture time. A host can write these records into a `.sp1cap` file unchanged: the file's "capture start" is the trigger.
 2. What time 0 is, per trigger: arming (immediate); the chip select falling edge (CS falling); the start of the matching transaction, which is the first one recorded (byte pattern); the INT edge (INT edge).
 3. Protocol captures record nothing before the trigger, so their timestamps are never negative. Raw captures keep pre-trigger samples; [raw records](#kind-0x05-raw) number samples relative to the trigger sample instead of timestamping them.
-4. Power records sent outside a capture (before `Triggered`, or after `Finished`) carry device clock time. The device sends each power record on the timebase in force when it sends it, and sends a reading taken before the trigger before `Triggered`. Since the stream is in order, the host always knows which clock a timestamp uses.
+4. Power records say which clock they use: a reading taken outside a capture (before the trigger, or after `Finished`) has the [`DEVICE_CLOCK` flag](#kind-0x04-power) set and carries device clock time. A reading inside a capture carries capture time. The flag, not the record's position in the stream, decides, so a host that joined mid-stream or lost `Triggered` still reads it correctly.
+5. In protocol mode, a transaction already in progress when the trigger fires (its chip select fell, or its first clock edge came, before the trigger) is dropped. It is not recorded and not counted as lost. This can only happen with the immediate and INT edge triggers: CS falling and byte pattern triggers fire at the start of a transaction.
 
-**Trigger time.** `Triggered` gives the trigger instant on the device clock. `Triggered` minus `Armed` is how long the trigger took. To get the trigger's wall-clock time (the `.sp1cap` start time field), the host maps the device clock to its own clock with `GetStatus`: it notes its wall clock when it sends the command (t0) and when the reply arrives (t1), and takes the reply's device time as having been read at (t0 + t1) / 2. The error is at most half the round trip, about 1 ms at full speed. The host repeats this as often as it needs; the device clock does not reset while the device stays powered.
+**Trigger time.** `Triggered` gives the trigger instant on the device clock. `Triggered` minus `Armed` is how long the trigger took. To get the trigger's wall-clock time (the `.sp1cap` start time field), the host maps the device clock to its own clock with `GetStatus`: it notes its wall clock when it sends the command (t0) and when the `Status` with the matching `to_seq` arrives (t1), and takes the reply's device time as having been read at (t0 + t1) / 2. The error is at most half the round trip, about 1 ms at full speed. The host repeats this as often as it needs; the device clock does not reset while the device stays powered.
 
 ## Host-to-device messages
 
@@ -167,7 +188,7 @@ Arms a capture. The device replies `Armed`, sends `Triggered` when the trigger f
 | --- | --- | --- | --- |
 | 0 | 1 | mode | 0 protocol, 1 raw timing. |
 | 1 | 4 | trigger timeout (ms) | At least 1: every arm has a timeout. When it expires before the trigger, the capture finishes with reason `TriggerTimeout`. |
-| 5 | 4 | max duration (ms) | Recording stops this long after the trigger. 0 means no time limit. |
+| 5 | 4 | max duration (ms) | Recording stops this long after the trigger, with reason `Duration`. At least 1 in protocol mode, so every protocol capture ends. 0 (no time limit) is allowed only in raw mode, which ends after its samples. |
 | 9 | 1 | trigger kind | See below. |
 | 10 | t | trigger parameters | Size depends on the kind. |
 | 10 + t | m | mode parameters | Size depends on the mode. |
@@ -188,11 +209,13 @@ Arms a capture. The device replies `Armed`, sends `Triggered` when the trigger f
 | 0 | 1 | cs | Chip select, or `0xFF` for any. |
 | 1 | 1 | direction | 0 DO (console to device), 1 DI (device to console). |
 | 2 | 2 | within | Search window: the pattern must end within the first `within` bytes. |
-| 4 | 1 | len | Pattern length, 1 to 8. |
+| 4 | 1 | len | Pattern length, 1 to 8. Any value decodes (`len` value and mask bytes follow); a value outside 1 to 8 is then refused as field 3. |
 | 5 | len | value | |
 | 5 + len | len | mask | Byte `i` matches data byte `d` when `d & mask[i] == value[i] & mask[i]`. |
 
-**Protocol mode parameters** (12 bytes). 0 means no limit. The capture finishes with reason `Limit` when any limit is reached. The max duration above still applies, so a capture with no limits still ends.
+**Protocol mode parameters** (12 bytes). 0 means no limit. The capture finishes with reason `Limit` when any limit is reached. The required max duration above still applies, so a capture with none of these limits still ends.
+
+A transaction already in progress when the trigger fires is dropped, not recorded and not counted as lost ([Timebase](#timebase), rule 5).
 
 | Offset | Size | Field |
 | --- | --- | --- |
@@ -206,7 +229,7 @@ Arms a capture. The device replies `Armed`, sends `Triggered` when the trigger f
 | --- | --- | --- | --- |
 | 0 | 4 | sample rate (Hz) | The device may round down to a rate it can produce. Raw records carry the actual rate. |
 | 4 | 4 | samples | Total, pre-trigger samples included. |
-| 8 | 4 | pre-trigger samples | At most `samples`. |
+| 8 | 4 | pre-trigger samples | At most `samples`. Must be 0 with the immediate trigger, which has no "before". |
 | 12 | 1 | channel mask | Bit `n` samples signal `n` (see [Signals](#signals)). Not 0. |
 
 **Validation.** The device replies `InvalidArgument` with one of these field ids. `ArmConfig::validate` checks the ones that don't depend on the device.
@@ -218,11 +241,14 @@ Arms a capture. The device replies `Armed`, sends `Triggered` when the trigger f
 | 3 | pattern | `len` not 1 to 8, or `len > within` |
 | 4 | sample rate | 0, or above the device's maximum |
 | 5 | samples | 0, or more than the buffer holds |
-| 6 | pre-trigger | More than `samples` |
+| 6 | pre-trigger | More than `samples`, or not 0 with the immediate trigger |
 | 7 | channels | Mask 0 |
 | 8 | clock | Self-test clock 0 or unsupported |
 | 9 | power period | Power sampling period unsupported |
 | 10 | transactions | Self-test transaction count 0 |
+| 11 | max duration | 0 in protocol mode |
+
+A value outside a closed set (an unknown mode, trigger kind, pattern direction or INT edge) makes the rest of the payload unparseable, so the device replies `Malformed`, not `InvalidArgument`.
 
 If a capture or self-test is already running, the device replies `Busy`.
 
@@ -243,12 +269,19 @@ Runs the loopback self-test: spare PIO state machines generate EXI traffic on th
 
 **Safety precondition** ([AGENTS.md](../AGENTS.md) hard rule 1). Before it enables any generator output, the device:
 
-1. Watches CLK for EXI clock activity. If it sees any, the board may be in a running console: it refuses with reason `ClockActivity`.
-2. Checks the DUT, according to the DUT safety field:
+1. Watches CLK for EXI clock activity for at least 100 ms (`SELF_TEST_WATCH_MS`; the firmware documents its actual window). If it sees any, the board may be in a running console: it refuses with reason `ClockActivity`.
+2. Where the board can sense SP1's 3.3 V supply, checks it. If it is powered, the board is in a console that is on: it refuses with reason `ConsolePowered`.
+3. Checks the DUT, according to the DUT safety field:
    - **0, no DUT fitted:** if it reads the DUT supply as powered, a DUT may be fitted and running: it refuses with reason `DutNotInReset`.
    - **1, hold in reset:** it asserts the DUT's RESET line for the whole test. If it can't drive RESET, it refuses with reason `DutResetUnavailable`.
 
 A refusal is an `Error` with code `SelfTestRefused`, the reason, and a detail value. The generator never starts, and no line is driven.
+
+Limits of these checks:
+
+- A console that is on but idle drives no clock, so the clock check alone can't prove the board is out of a console.
+- The clock check stops once the generator runs, because the generator then drives CLK itself. A console powered on during the test is not detected by it.
+- Until the board senses SP1's 3.3 V (a hardware TODO for the board design, M3, which then sets `ConsolePowered`), the host must also get the operator to confirm the board is not in a console before every self-test, as an explicit operator action (hard rule 6).
 
 If the checks pass, the device arms a protocol capture with an immediate trigger, replies `Armed`, runs the generator, streams the captured records, and finishes with reason `SelfTestDone`. The host compares the records with the traffic it expects from the seed. The traffic pattern itself is defined with the firmware (M1).
 
@@ -271,8 +304,8 @@ Empty payload. The device replies `Status`.
 | --- | --- | --- |
 | `0x80` | Ack | 2 bytes |
 | `0x81` | Error | 9 bytes |
-| `0x82` | DeviceInfo | 23 + firmware + serial + 2 × pins bytes |
-| `0x83` | Status | 26 bytes |
+| `0x82` | DeviceInfo | 26 + firmware + serial + hardware + 2 × pins bytes |
+| `0x83` | Status | 28 bytes |
 | `0x84` | Armed | 11 bytes |
 | `0x85` | Triggered | 8 bytes |
 | `0x86` | Finished | 21 bytes |
@@ -318,26 +351,30 @@ Hosts keep unknown codes with their reason and argument.
 | 1 | ClockActivity | Clock edges counted during the check. |
 | 2 | DutNotInReset | DUT supply voltage in mV. |
 | 3 | DutResetUnavailable | 0 |
+| 4 | ConsolePowered | SP1 3.3 V in mV. Reserved until the board can sense it. |
 
 ### `0x82` DeviceInfo
 
-The first three fields are version-stable.
+The first four fields are version-stable. Strings are UTF-8 with a 1-byte length, so each is at most 255 bytes.
 
 | Offset | Size | Field | Notes |
 | --- | --- | --- | --- |
-| 0 | 1 | protocol major | |
-| 1 | 1 | protocol minor | |
-| 2 | 1 | firmware length `f` | At most 255. |
-| 3 | f | firmware version | UTF-8, same encoding as the `.sp1cap` firmware field. |
-| 3 + f | 1 | serial length `s` | At most 255. |
-| 4 + f | s | serial number | UTF-8, the same string as the USB serial number descriptor (for example the RP2350 unique ID in hex). Tells several analyzers apart. May be empty. |
-| 4 + f + s | 4 | system clock (Hz) | |
-| 8 + f + s | 4 | capture buffer (bytes) | |
-| 12 + f + s | 2 | max message length | Largest decoded frame the device sends and accepts. |
-| 14 + f + s | 4 | capabilities | See below. |
-| 18 + f + s | 4 | max raw sample rate (Hz) | 0 without raw timing. |
-| 22 + f + s | 1 | pin count `p` | |
-| 23 + f + s | 2p | pin map | `(signal, gpio)` pairs, same encoding as the `.sp1cap` pin map field. |
+| 0 | 2 | to_seq | The `GetInfo` this answers. |
+| 2 | 1 | protocol major | |
+| 3 | 1 | protocol minor | |
+| 4 | 1 | firmware length `f` | |
+| 5 | f | firmware version | Same encoding as the `.sp1cap` firmware field. |
+| 5 + f | 1 | serial length `s` | |
+| 6 + f | s | serial number | The same string as the USB serial number descriptor (for example the RP2350 unique ID in hex). Tells several analyzers apart. May be empty. |
+| 6 + f + s | 1 | hardware length `h` | |
+| 7 + f + s | h | hardware | What the firmware runs on: a board name and revision such as `sp1der-v1.0`, or `pico2` for a bare Pico 2 bench setup. May be empty. |
+| 7 + f + s + h | 4 | system clock (Hz) | |
+| 11 + f + s + h | 4 | capture buffer (bytes) | |
+| 15 + f + s + h | 2 | max message length | Largest decoded frame the device sends and accepts. |
+| 17 + f + s + h | 4 | capabilities | See below. |
+| 21 + f + s + h | 4 | max raw sample rate (Hz) | 0 without raw timing. |
+| 25 + f + s + h | 1 | pin count `p` | |
+| 26 + f + s + h | 2p | pin map | `(signal, gpio)` pairs, same encoding as the `.sp1cap` pin map field. |
 
 **Capability bits** (`capability` module; `DeviceInfo::has` tests them). The immediate trigger needs no bit: every device supports it. Hosts ignore bits they don't know.
 
@@ -356,13 +393,14 @@ The first three fields are version-stable.
 
 | Offset | Size | Field | Notes |
 | --- | --- | --- | --- |
-| 0 | 1 | state | 0 idle, 1 armed (waiting for trigger), 2 capturing, 3 self-test. Hosts keep unknown values. |
-| 1 | 1 | power sampling | 0 off, 1 on. |
-| 2 | 8 | device time (ns) | Current [device clock](#timebase). |
-| 10 | 4 | buffer used (bytes) | Captured data waiting to be sent. |
-| 14 | 4 | transactions | Recorded since the last arm. |
-| 18 | 4 | lost | Transactions lost to overflow since the last arm, where the device knew the count. |
-| 22 | 4 | overflows | Overflow records sent since the last arm. |
+| 0 | 2 | to_seq | The `GetStatus` this answers. |
+| 2 | 1 | state | 0 idle, 1 armed (waiting for trigger), 2 capturing, 3 self-test. Hosts keep unknown values. |
+| 3 | 1 | power sampling | 0 off, 1 on. |
+| 4 | 8 | device time (ns) | Current [device clock](#timebase). |
+| 12 | 4 | buffer used (bytes) | Captured data waiting to be sent. |
+| 16 | 4 | transactions | Recorded since the last arm. |
+| 20 | 4 | lost | Transactions lost to overflow since the last arm, where the device knew the count. |
+| 24 | 4 | overflows | Overflow records sent since the last arm. |
 
 A capture that has ended shows state idle; its outcome is in the `Finished` message.
 
@@ -412,11 +450,14 @@ One piece of a record too large for one message.
 
 Rules:
 
-- The parts of one record are sent in order, back to back. No other message is sent between them.
+- The parts of one record are sent in order, back to back, in frames with consecutive `seq`. No other message is sent between them.
 - The first part has offset 0. The last ends at the body length.
 - A record that fits in one `Record` message is never split.
+- The body length is at most `MAX_RECORD_BODY` (1,048,576 bytes). The device truncates transactions (with the truncated flag) and splits raw sample blocks into several raw records to stay under it. Hosts refuse a part that claims more.
 
-A host that sees a part that doesn't continue the record in progress, or another message in the middle of a record, drops the partial record and reports it as lost. `RecordAssembler` in `sp1der-proto` checks these rules.
+A host that sees a part that doesn't continue the record in progress (wrong record, wrong offset, or not the next `seq`), or another message in the middle of a record, drops the partial record and reports it as lost. `RecordAssembler` in `sp1der-proto` checks these rules.
+
+The device sends records with `send_record_frames`, which encodes each frame, parts included, straight into one `MAX_FRAME_LEN` buffer (`encode_frame_in_place`), so a send needs no other buffer. `send_record` and `encode_frame` do the same with temporary stack buffers, for hosts and tests.
 
 ## Capture records
 
@@ -430,7 +471,7 @@ The stream carries the `.sp1cap` record kinds. Kinds `0x01` and `0x02` are speci
 | `0x04` | power | 15 bytes |
 | `0x05` | raw | 13 + samples bytes |
 
-Hosts skip kinds they don't know.
+Hosts skip kinds they don't know. Each body has an exact length that never changes; a record that needs another field becomes a new kind.
 
 ### Kind `0x02` overflow
 
@@ -452,10 +493,10 @@ One DUT power monitor reading. The monitor averages over its conversion time, so
 
 | Offset | Size | Field | Notes |
 | --- | --- | --- | --- |
-| 0 | 8 | timestamp (ns) | When the reading completed: capture time inside a capture, device clock outside one ([Timebase](#timebase)). |
+| 0 | 8 | timestamp (ns) | When the reading completed: capture time inside a capture, device clock outside one (flags bit 1 set; see [Timebase](#timebase)). |
 | 8 | 4 | current (µA) | i32. Negative means current flowing back into the supply. |
 | 12 | 2 | bus voltage (mV) | |
-| 14 | 1 | flags | Bit 0: overrange (the true current is at least this). Other bits reserved and preserved. |
+| 14 | 1 | flags | Bit 0: overrange (the true current is at least this). Bit 1: device clock (the timestamp is device clock time, because the reading was taken outside a capture). Other bits reserved and preserved. |
 
 ### Kind `0x05` raw
 
@@ -477,19 +518,20 @@ Signal ids, shared by the pin map, edge records and raw samples: 0 CLK, 1 DO, 2 
 ## A capture, end to end
 
 ```text
-host                                  device
-00                                    (decoder starts clean)
-GetInfo(1.0)            seq 0  ->
-                               <-     DeviceInfo                        seq 40
-GetStatus               seq 1  ->     (host notes t0)
-                               <-     Status(device 5.000 s)            seq 41   (host notes t1)
-Arm(CS falling, 30 s)   seq 2  ->
-                               <-     Armed(to_seq 2, device 5.010 s)   seq 42
-                               <-     Triggered(device 6.214 s)         seq 43   capture time 0
-                               <-     Record(transaction, +0 ns)        seq 44
-                               <-     Record(overflow, lost 3)          seq 45
-                               <-     RecordPart x 3 (large transfer)   seq 46-48
-                               <-     Finished(limit, ...)              seq 49
+host                                     device
+00                                       (decoder starts clean)
+GetInfo(1.0)               seq 0  ->
+                                  <-     DeviceInfo(to_seq 0)              seq 40
+GetStatus                  seq 1  ->     (host notes t0)
+                                  <-     Status(to_seq 1, device 5.000 s)  seq 41   (host notes t1)
+Arm(CS falling, 30 s,      seq 2  ->
+    max duration 60 s)
+                                  <-     Armed(to_seq 2, device 5.010 s)   seq 42
+                                  <-     Triggered(device 6.214 s)         seq 43   capture time 0
+                                  <-     Record(transaction, +0 ns)        seq 44
+                                  <-     Record(overflow, lost 3)          seq 45
+                                  <-     RecordPart x 3 (large transfer)   seq 46-48
+                                  <-     Finished(limit, ...)              seq 49
 ```
 
 The trigger came 1.204 s after arming. Its wall-clock time is (t0 + t1) / 2 + 1.214 s.
@@ -500,9 +542,9 @@ The `sp1der-proto` decoders never panic and never allocate. Every problem is an 
 
 - frame errors (`FrameError`): too long for the buffer, broken COBS, too short, CRC mismatch. None is fatal; the decoder resyncs at the next delimiter;
 - payload errors (`DecodeError`): truncated, length mismatch, a value outside its range, invalid UTF-8, unknown host message type, incompatible major version. A device answers a command it cannot decode with `Error` `Malformed`, `UnknownMessage` or `IncompatibleVersion`;
-- record part errors (`AssemblyError`): a lost part, or a record interrupted by another message.
+- record part errors (`AssemblyError`): a lost part (including a gap in `seq`), a record interrupted by another message, or a body over `MAX_RECORD_BODY`.
 
-The tests in `crates/sp1der-proto/tests/protocol.rs` cover round trips of every message, every truncation, frames split at every chunk size, resync after corruption and mid-stream joins, oversized frames, version mismatches, and seeded random payloads and streams.
+The tests in `crates/sp1der-proto/tests/protocol.rs` cover round trips of every message, every truncation, frames split at every chunk size, resync after corruption and mid-stream joins, oversized frames and records, version mismatches, `seq` gaps and duplicates, spliced records, in-place encoding against the buffered encoders, and seeded random payloads and streams.
 
 ## Limits
 
@@ -513,6 +555,8 @@ The tests in `crates/sp1der-proto/tests/protocol.rs` cover round trips of every 
 | `MAX_FRAME_LEN` (on the wire, with delimiter) | 2,058 bytes |
 | `MAX_RECORD_BODY_IN_MESSAGE` | 2,035 bytes |
 | `MAX_PART_CHUNK` | 2,031 bytes |
+| `MAX_RECORD_BODY` | 1,048,576 bytes (1 MiB) |
 | `MAX_PATTERN_LEN` | 8 bytes |
+| `SELF_TEST_WATCH_MS` | 100 ms |
 
-At full speed the framing costs 13 bytes per 2,035-byte record message (header, CRC, COBS and delimiter), about 0.6%.
+**Overhead.** A full frame costs 10 to 18 bytes of framing: 4 header, 4 CRC, 1 delimiter, and 1 to 9 COBS bytes (1, plus 1 per 254-byte run with no zero byte). A full `Record` message adds its 5-byte record prefix: 15 to 23 bytes per 2,035 body bytes, 0.7% to 1.1%. A full `RecordPart` adds 9 bytes (prefix and offset): 19 to 27 bytes per 2,031 bytes, 0.9% to 1.3%.
