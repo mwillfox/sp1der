@@ -140,9 +140,9 @@ fn overflow_is_reported_and_kept_in_the_file() {
             "3",
         ],
     );
-    assert!(run.status.success(), "{}", stderr(&run));
+    assert_eq!(run.status.code(), Some(5), "{}", stderr(&run));
     assert!(stdout(&run).contains("OVERFLOW: 1 overflow records, 3 transactions lost"));
-    assert!(stderr(&run).contains("warning: OVERFLOW"));
+    assert!(stderr(&run).contains("error: OVERFLOW"));
     let cap = out.read();
     assert_eq!(cap.records.len(), 41);
     assert!(matches!(&cap.records[10], Record::Overflow(o) if o.lost == 3));
@@ -188,7 +188,8 @@ fn replay_is_faithful() {
             "100000",
         ],
     );
-    assert!(run.status.success(), "{}", stderr(&run));
+    // The fixture holds an overflow record, so a faithful replay exits 5.
+    assert_eq!(run.status.code(), Some(5), "{}", stderr(&run));
     assert!(stdout(&run).contains("result: complete (end of source data)"));
     let original = Capture::from_bytes(&std::fs::read(&src).unwrap()).unwrap();
     let replayed = out.read();
@@ -216,7 +217,8 @@ fn replay_with_trigger_starts_at_the_trigger() {
         &out,
         &["--sim-replay", src.to_str().unwrap(), "--trigger", "cs1"],
     );
-    assert!(run.status.success(), "{}", stderr(&run));
+    // The fixture's overflow record is replayed too, so the run exits 5.
+    assert_eq!(run.status.code(), Some(5), "{}", stderr(&run));
     let cap = out.read();
     match &cap.records[0] {
         Record::Transaction(t) => {

@@ -23,6 +23,9 @@ pub const EXIT_TRIGGER_TIMEOUT: u8 = 3;
 /// Exit status when the record stream broke off; the file holds what
 /// arrived before the break.
 pub const EXIT_TRUNCATED: u8 = 4;
+/// Exit status when a capture completed but lost data to overflow; the
+/// file holds every record received, including the overflow records.
+pub const EXIT_OVERFLOW: u8 = 5;
 
 /// Which device to use. Real USB devices are not supported yet.
 #[derive(clap::Args, Debug)]
@@ -695,7 +698,7 @@ fn capture(
             progress.overflows, progress.lost_transactions
         );
         writeln!(out, "{msg}")?;
-        eprintln!("warning: {msg}");
+        eprintln!("error: {msg}");
     }
     if wrote {
         writeln!(out, "wrote: {}", args.output.display())?;
@@ -714,6 +717,7 @@ fn capture(
     out.flush()?;
 
     Ok(match end {
+        CaptureEnd::Complete(_) if progress.overflows > 0 => ExitCode::from(EXIT_OVERFLOW),
         CaptureEnd::Complete(_) => ExitCode::SUCCESS,
         CaptureEnd::TriggerTimeout => {
             eprintln!(
