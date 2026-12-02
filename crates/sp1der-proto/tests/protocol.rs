@@ -187,10 +187,13 @@ fn with_device_messages(mut f: impl FnMut(DeviceMessage<'_>)) {
             proto_minor: PROTOCOL_MINOR,
             firmware: FirmwareVersion(FW),
         },
+        serial: "e66038b7134a3a2f",
         sys_clock_hz: 150_000_000,
         buffer_bytes: 400 * 1024,
         max_message_len: MAX_MESSAGE_LEN as u16,
-        capabilities: capability::PROTOCOL_CAPTURE | capability::POWER_MONITOR,
+        capabilities: capability::PROTOCOL_CAPTURE
+            | capability::POWER_MONITOR
+            | capability::TRIGGER_CS_FALLING,
         max_raw_rate_hz: 150_000_000,
         pin_map: PinMap::decode(&PINS).unwrap(),
     };
@@ -202,34 +205,39 @@ fn with_device_messages(mut f: impl FnMut(DeviceMessage<'_>)) {
                 firmware: FirmwareVersion(""),
                 ..info.version
             },
+            serial: "",
             pin_map: PinMap::default(),
             ..info
         }),
         DeviceMessage::Status(Status {
             state: DeviceState::CAPTURING,
             power_enabled: true,
-            time_ns: u64::MAX,
+            device_time_ns: u64::MAX,
             buffer_used: 1234,
             transactions: 56,
             lost: 7,
+            overflows: 2,
         }),
         DeviceMessage::Status(Status {
             state: DeviceState(200),
             power_enabled: false,
-            time_ns: 0,
+            device_time_ns: 0,
             buffer_used: 0,
             transactions: 0,
             lost: 0,
+            overflows: 0,
         }),
         DeviceMessage::Armed(Armed {
             to_seq: 9,
             mode: ModeKind::Protocol,
+            device_time_ns: 1_000,
         }),
         DeviceMessage::Armed(Armed {
             to_seq: 10,
             mode: ModeKind::Raw,
+            device_time_ns: u64::MAX,
         }),
-        DeviceMessage::Triggered(Triggered { timestamp_ns: 42 }),
+        DeviceMessage::Triggered(Triggered { device_time_ns: 42 }),
         DeviceMessage::Finished(Finished {
             reason: FinishReason::TRIGGER_TIMEOUT,
             transactions: 0,
@@ -284,9 +292,8 @@ fn with_device_messages(mut f: impl FnMut(DeviceMessage<'_>)) {
         })),
         DeviceMessage::Record(RecordRef::Raw {
             header: RawHeader {
-                timestamp_ns: 0,
+                first_sample: -17,
                 sample_rate_hz: 125_000_000,
-                trigger_index: 17,
                 channels: 0xFF,
             },
             samples: &samples,
@@ -418,26 +425,28 @@ fn payloads_have_documented_sizes() {
         9
     );
     assert_eq!(
-        size(&DeviceMessage::Triggered(Triggered { timestamp_ns: 0 })),
+        size(&DeviceMessage::Triggered(Triggered { device_time_ns: 0 })),
         8
     );
     assert_eq!(
         size(&DeviceMessage::Armed(Armed {
             to_seq: 0,
-            mode: ModeKind::Raw
+            mode: ModeKind::Raw,
+            device_time_ns: 0
         })),
-        3
+        11
     );
     assert_eq!(
         size(&DeviceMessage::Status(Status {
             state: DeviceState::IDLE,
             power_enabled: false,
-            time_ns: 0,
+            device_time_ns: 0,
             buffer_used: 0,
             transactions: 0,
-            lost: 0
+            lost: 0,
+            overflows: 0
         })),
-        22
+        26
     );
     assert_eq!(
         size(&DeviceMessage::Finished(Finished {
@@ -627,6 +636,7 @@ fn version_mismatch_is_rejected_cleanly() {
             proto_minor: 0,
             firmware: FirmwareVersion("9.0.0"),
         },
+        serial: "",
         sys_clock_hz: 1,
         buffer_bytes: 1,
         max_message_len: 64,
@@ -760,9 +770,8 @@ fn unknown_types_and_invalid_values() {
     assert!(EdgeRecord::decode(&body).is_err());
     // Raw record with a zero sample rate.
     let h = RawHeader {
-        timestamp_ns: 0,
+        first_sample: -17,
         sample_rate_hz: 0,
-        trigger_index: NO_TRIGGER_INDEX,
         channels: 1,
     };
     assert!(RawHeader::split_body(&h.encode()).is_err());
@@ -790,14 +799,22 @@ fn unknown_types_and_invalid_values() {
     assert!(DeviceMessage::decode(device_type::RECORD_PART, &p).is_ok());
     p.push(3);
     assert!(DeviceMessage::decode(device_type::RECORD_PART, &p).is_err());
-    // Device info pin count larger than what follows.
-    let mut p = vec![1, 0, 0];
+    // Device info pin count larger than what follows (empty firmware and
+    // serial).
+    let mut p = vec![1, 0, 0, 0];
     p.extend([0u8; 18]);
     p.push(3);
     p.extend([0u8; 5]);
     assert!(DeviceMessage::decode(device_type::DEVICE_INFO, &p).is_err());
     p.push(0);
     assert!(DeviceMessage::decode(device_type::DEVICE_INFO, &p).is_ok());
+    // Serial number that is not UTF-8.
+    p[3] = 1;
+    p.insert(4, 0xFF);
+    assert_eq!(
+        DeviceMessage::decode(device_type::DEVICE_INFO, &p),
+        Err(DecodeError::InvalidUtf8)
+    );
     // Firmware version that is not UTF-8.
     assert_eq!(
         VersionInfo::decode(&[1, 0, 1, 0xFF]),
@@ -1000,9 +1017,8 @@ fn copy_body_matches_encode_body_at_every_offset() {
     let records = [
         RecordRef::Raw {
             header: RawHeader {
-                timestamp_ns: 3,
+                first_sample: 3,
                 sample_rate_hz: 10,
-                trigger_index: NO_TRIGGER_INDEX,
                 channels: 3,
             },
             samples: &samples,
@@ -1210,4 +1226,67 @@ fn byte_pattern_matching() {
     assert!(p.matches(&late));
     assert!(BytePattern::exact(ChipSelect(0), Direction::Out, 4, &[]).is_none());
     assert!(BytePattern::exact(ChipSelect(0), Direction::Out, 9, &[0; 9]).is_none());
+}
+
+#[test]
+fn raw_sample_times_count_from_the_trigger() {
+    let h = RawHeader {
+        first_sample: -4,
+        sample_rate_hz: 1_000_000,
+        channels: 0x1F,
+    };
+    assert_eq!(h.sample_time_ns(0), -4_000);
+    assert_eq!(h.sample_time_ns(4), 0);
+    assert_eq!(h.sample_time_ns(5), 1_000);
+    let far = RawHeader {
+        first_sample: i64::MAX,
+        sample_rate_hz: 1,
+        channels: 1,
+    };
+    assert_eq!(
+        far.sample_time_ns(u32::MAX),
+        (i128::from(i64::MAX) + i128::from(u32::MAX)) * 1_000_000_000
+    );
+}
+
+#[test]
+fn capture_interface_is_distinct_from_cmsis_dap() {
+    assert!(usb::is_capture_interface(0xFF, 0x53, 0x01));
+    // CMSIS-DAP v2 is vendor class 0xFF with subclass and protocol 0.
+    assert!(!usb::is_capture_interface(0xFF, 0x00, 0x00));
+    assert!(!usb::CAPTURE_INTERFACE_NAME.contains("CMSIS-DAP"));
+}
+
+#[test]
+fn device_info_capabilities() {
+    let info = DeviceInfo {
+        version: VersionInfo {
+            proto_major: PROTOCOL_MAJOR,
+            proto_minor: PROTOCOL_MINOR,
+            firmware: FirmwareVersion("0.1.0"),
+        },
+        serial: "0001",
+        sys_clock_hz: 150_000_000,
+        buffer_bytes: 400 * 1024,
+        max_message_len: MAX_MESSAGE_LEN as u16,
+        capabilities: capability::PROTOCOL_CAPTURE | capability::TRIGGER_PATTERN,
+        max_raw_rate_hz: 0,
+        pin_map: PinMap::default(),
+    };
+    assert!(info.has(capability::PROTOCOL_CAPTURE));
+    assert!(info.has(capability::PROTOCOL_CAPTURE | capability::TRIGGER_PATTERN));
+    assert!(!info.has(capability::TRIGGER_PATTERN | capability::RAW_TIMING));
+    let msg = DeviceMessage::Info(info);
+    let wire = frame_bytes(1, &msg);
+    let mut seen = false;
+    decode_all(&wire, |ev| {
+        let frame = ev.unwrap();
+        let DeviceMessage::Info(back) = DeviceMessage::from_frame(&frame).unwrap() else {
+            panic!("not info");
+        };
+        assert_eq!(back.serial, "0001");
+        assert_eq!(back.capabilities, info.capabilities);
+        seen = true;
+    });
+    assert!(seen);
 }

@@ -103,7 +103,9 @@ pub mod tx_flags {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TransactionHeader {
     /// Start of the transaction (CS falling edge, or first clock edge when
-    /// there is no CS), in nanoseconds since the capture started.
+    /// there is no CS), in nanoseconds since the capture started. Over USB
+    /// the capture starts at the trigger (`docs/usb-protocol.md`,
+    /// "Timebase").
     pub timestamp_ns: u64,
     /// Measured clock frequency in hertz, or 0 if unknown.
     pub clock_hz: u32,
@@ -291,8 +293,9 @@ pub mod power_flags {
 /// Treat values as lower bounds on peak current.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PowerRecord {
-    /// When the reading completed, in nanoseconds since the capture started
-    /// (see the timebase rules in `docs/usb-protocol.md`).
+    /// When the reading completed, in nanoseconds. Inside a capture this
+    /// counts from the trigger; outside one, from device power-on (see
+    /// "Timebase" in `docs/usb-protocol.md`).
     pub timestamp_ns: u64,
     /// DUT supply current in microamperes. Negative means current flowing
     /// back into the supply.
@@ -330,40 +333,38 @@ impl PowerRecord {
     }
 }
 
-/// Value of [`RawHeader::trigger_index`] when the trigger is not in this
-/// block.
-pub const NO_TRIGGER_INDEX: u32 = u32::MAX;
-
 /// Fixed part of a [`RecordKind::RAW`] body: a block of raw timing samples.
 ///
 /// The header is followed by one byte per sample. Bit `n` of a sample byte
-/// is the level of `Signal(n)` (bit 0 CLK, bit 1 DO, and so on). Sample `i`
-/// was taken at `timestamp_ns + i * 1e9 / sample_rate_hz`.
+/// is the level of `Signal(n)` (bit 0 CLK, bit 1 DO, and so on).
+///
+/// Samples are numbered from the trigger: sample 0 is the first sample at
+/// or after the trigger, and pre-trigger samples have negative numbers.
+/// Sample `i` of this block is number `first_sample + i`, taken
+/// `(first_sample + i) * 1e9 / sample_rate_hz` nanoseconds after the
+/// trigger (before it when negative). Numbering samples instead of
+/// timestamping them keeps pre-trigger data exact without a signed
+/// timestamp.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RawHeader {
-    /// Time of the first sample in this block, in nanoseconds since the
-    /// capture started.
-    pub timestamp_ns: u64,
-    /// Sample rate in hertz. Exact; timestamps are derived from it.
+    /// Number of the first sample in this block, relative to the trigger.
+    pub first_sample: i64,
+    /// Sample rate in hertz. Exact; sample times are derived from it.
     pub sample_rate_hz: u32,
-    /// Index of the trigger sample within this block, or
-    /// [`NO_TRIGGER_INDEX`].
-    pub trigger_index: u32,
     /// Bit mask of the signals that were sampled. Bits outside it read as 0.
     pub channels: u8,
 }
 
 impl RawHeader {
     /// Encoded size in bytes.
-    pub const LEN: usize = 17;
+    pub const LEN: usize = 13;
 
     /// Encode into a fixed buffer.
     pub fn encode(&self) -> [u8; Self::LEN] {
         let mut out = [0u8; Self::LEN];
-        out[0..8].copy_from_slice(&self.timestamp_ns.to_le_bytes());
+        out[0..8].copy_from_slice(&self.first_sample.to_le_bytes());
         out[8..12].copy_from_slice(&self.sample_rate_hz.to_le_bytes());
-        out[12..16].copy_from_slice(&self.trigger_index.to_le_bytes());
-        out[16] = self.channels;
+        out[12] = self.channels;
         out
     }
 
@@ -371,9 +372,8 @@ impl RawHeader {
     pub fn split_body(body: &[u8]) -> Result<(Self, &[u8]), DecodeError> {
         let mut r = Reader::new(body);
         let h = RawHeader {
-            timestamp_ns: r.u64()?,
+            first_sample: r.i64()?,
             sample_rate_hz: r.u32()?,
-            trigger_index: r.u32()?,
             channels: r.u8()?,
         };
         if h.sample_rate_hz == 0 {
@@ -383,6 +383,13 @@ impl RawHeader {
             });
         }
         Ok((h, r.rest()))
+    }
+
+    /// Time of sample `i` of this block relative to the trigger, in
+    /// nanoseconds (negative before the trigger), rounded toward zero.
+    pub fn sample_time_ns(&self, i: u32) -> i128 {
+        let n = i128::from(self.first_sample) + i128::from(i);
+        n * 1_000_000_000 / i128::from(self.sample_rate_hz.max(1))
     }
 }
 

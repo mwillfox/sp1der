@@ -204,6 +204,13 @@ pub mod capability {
     pub const POWER_MONITOR: u32 = 1 << 3;
     /// Can hold the DUT in reset (for [`DutSafety::HoldDutInReset`](crate::DutSafety::HoldDutInReset)).
     pub const DUT_RESET: u32 = 1 << 4;
+    /// Chip select falling edge trigger
+    /// ([`Trigger::CsFalling`](crate::Trigger::CsFalling)).
+    pub const TRIGGER_CS_FALLING: u32 = 1 << 5;
+    /// Byte pattern trigger ([`Trigger::Pattern`](crate::Trigger::Pattern)).
+    pub const TRIGGER_PATTERN: u32 = 1 << 6;
+    /// INT edge trigger ([`Trigger::IntEdge`](crate::Trigger::IntEdge)).
+    pub const TRIGGER_INT_EDGE: u32 = 1 << 7;
 }
 
 /// The version-stable start of [`DeviceInfo`]: readable from a device of
@@ -249,6 +256,10 @@ impl<'a> VersionInfo<'a> {
 pub struct DeviceInfo<'a> {
     /// Protocol and firmware version (version-stable layout).
     pub version: VersionInfo<'a>,
+    /// Board serial number (UTF-8, for example the RP2350's unique ID in
+    /// hex), the same string as the USB serial number descriptor. Lets a
+    /// host tell several analyzers apart. May be empty.
+    pub serial: &'a str,
     /// Analyzer system clock in hertz.
     pub sys_clock_hz: u32,
     /// Capture ring buffer size in bytes.
@@ -269,6 +280,13 @@ impl DeviceInfo<'_> {
     pub const MAX_PINS: usize = 255;
     /// Longest firmware version the message can carry, in bytes.
     pub const MAX_FIRMWARE_LEN: usize = 255;
+    /// Longest serial number the message can carry, in bytes.
+    pub const MAX_SERIAL_LEN: usize = 255;
+
+    /// Whether the device has every capability bit in `bits`.
+    pub fn has(&self, bits: u32) -> bool {
+        self.capabilities & bits == bits
+    }
 }
 
 /// Snapshot of the device state, the reply to
@@ -279,31 +297,40 @@ pub struct Status {
     pub state: DeviceState,
     /// Whether DUT power sampling is on.
     pub power_enabled: bool,
-    /// Current time on the stream timebase, in nanoseconds.
-    pub time_ns: u64,
+    /// Current time on the device clock: nanoseconds since the device
+    /// powered on. Hosts use it to map device time to wall-clock time.
+    pub device_time_ns: u64,
     /// Capture buffer bytes waiting to be sent.
     pub buffer_used: u32,
     /// Transactions recorded since the last arm.
     pub transactions: u32,
     /// Transactions lost to overflow since the last arm.
     pub lost: u32,
+    /// Overflow records sent since the last arm.
+    pub overflows: u32,
 }
 
-/// A capture or self-test was armed. The stream timebase restarts at 0 at
-/// this point: every timestamp after this message counts from here.
+/// A capture or self-test was armed and is waiting for its trigger.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Armed {
     /// The `seq` of the Arm or SelfTest command.
     pub to_seq: u16,
     /// The capture mode.
     pub mode: ModeKind,
+    /// When it was armed, on the device clock (nanoseconds since the device
+    /// powered on).
+    pub device_time_ns: u64,
 }
 
-/// The trigger fired.
+/// The trigger fired. This instant is time 0 of the capture: every record
+/// timestamp after this message, up to [`Finished`], counts nanoseconds
+/// from it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Triggered {
-    /// When, in nanoseconds on the stream timebase.
-    pub timestamp_ns: u64,
+    /// When the trigger fired, on the device clock (nanoseconds since the
+    /// device powered on). Subtract [`Armed::device_time_ns`] for the wait;
+    /// map it to wall-clock time for the `.sp1cap` start time.
+    pub device_time_ns: u64,
 }
 
 /// Why a capture ended. Unknown values are kept.
@@ -548,9 +575,9 @@ pub enum DeviceMessage<'a> {
     Info(DeviceInfo<'a>),
     /// State snapshot.
     Status(Status),
-    /// A capture was armed; the timebase restarts.
+    /// A capture was armed and waits for its trigger.
     Armed(Armed),
-    /// The trigger fired.
+    /// The trigger fired: time 0 of the capture.
     Triggered(Triggered),
     /// The capture ended.
     Finished(Finished),
@@ -601,6 +628,9 @@ impl<'a> DeviceMessage<'a> {
             }
             device_type::DEVICE_INFO => {
                 let version = VersionInfo::read(&mut r)?;
+                let serial_len = usize::from(r.u8()?);
+                let serial = core::str::from_utf8(r.bytes(serial_len)?)
+                    .map_err(|_| DecodeError::InvalidUtf8)?;
                 let sys_clock_hz = r.u32()?;
                 let buffer_bytes = r.u32()?;
                 let max_message_len = r.u16()?;
@@ -610,6 +640,7 @@ impl<'a> DeviceMessage<'a> {
                 let pin_map = PinMap::decode(r.bytes(pins * PinAssignment::LEN)?)?;
                 DeviceMessage::Info(DeviceInfo {
                     version,
+                    serial,
                     sys_clock_hz,
                     buffer_bytes,
                     max_message_len,
@@ -621,17 +652,19 @@ impl<'a> DeviceMessage<'a> {
             device_type::STATUS => DeviceMessage::Status(Status {
                 state: DeviceState(r.u8()?),
                 power_enabled: bool_byte("power enabled", r.u8()?)?,
-                time_ns: r.u64()?,
+                device_time_ns: r.u64()?,
                 buffer_used: r.u32()?,
                 transactions: r.u32()?,
                 lost: r.u32()?,
+                overflows: r.u32()?,
             }),
             device_type::ARMED => DeviceMessage::Armed(Armed {
                 to_seq: r.u16()?,
                 mode: ModeKind::decode(r.u8()?)?,
+                device_time_ns: r.u64()?,
             }),
             device_type::TRIGGERED => DeviceMessage::Triggered(Triggered {
-                timestamp_ns: r.u64()?,
+                device_time_ns: r.u64()?,
             }),
             device_type::FINISHED => DeviceMessage::Finished(Finished {
                 reason: FinishReason(r.u8()?),
@@ -697,6 +730,12 @@ impl Message for DeviceMessage<'_> {
                     len: fw.len(),
                     max: DeviceInfo::MAX_FIRMWARE_LEN,
                 })?;
+                let serial_len =
+                    u8::try_from(i.serial.len()).map_err(|_| EncodeError::TooLong {
+                        field: "serial number",
+                        len: i.serial.len(),
+                        max: DeviceInfo::MAX_SERIAL_LEN,
+                    })?;
                 let pins = u8::try_from(i.pin_map.len()).map_err(|_| EncodeError::TooLong {
                     field: "pin map",
                     len: i.pin_map.len(),
@@ -706,6 +745,8 @@ impl Message for DeviceMessage<'_> {
                 w.u8(i.version.proto_minor)?;
                 w.u8(fw_len)?;
                 w.bytes(fw)?;
+                w.u8(serial_len)?;
+                w.bytes(i.serial.as_bytes())?;
                 w.u32(i.sys_clock_hz)?;
                 w.u32(i.buffer_bytes)?;
                 w.u16(i.max_message_len)?;
@@ -717,16 +758,18 @@ impl Message for DeviceMessage<'_> {
             DeviceMessage::Status(s) => {
                 w.u8(s.state.0)?;
                 w.u8(u8::from(s.power_enabled))?;
-                w.u64(s.time_ns)?;
+                w.u64(s.device_time_ns)?;
                 w.u32(s.buffer_used)?;
                 w.u32(s.transactions)?;
                 w.u32(s.lost)?;
+                w.u32(s.overflows)?;
             }
             DeviceMessage::Armed(a) => {
                 w.u16(a.to_seq)?;
                 w.u8(a.mode as u8)?;
+                w.u64(a.device_time_ns)?;
             }
-            DeviceMessage::Triggered(t) => w.u64(t.timestamp_ns)?,
+            DeviceMessage::Triggered(t) => w.u64(t.device_time_ns)?,
             DeviceMessage::Finished(f) => {
                 w.u8(f.reason.0)?;
                 w.u32(f.transactions)?;

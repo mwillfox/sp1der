@@ -15,6 +15,8 @@
 //! - [`host`]: host-to-device commands ([`HostMessage`]).
 //! - [`device`]: device-to-host replies and the capture stream
 //!   ([`DeviceMessage`]).
+//! - [`usb`]: how a host finds the capture interface next to the
+//!   CMSIS-DAP and UART interfaces.
 //!
 //! Decoders borrow from their input, never allocate, and never panic:
 //! malformed input is a [`DecodeError`] or [`FrameError`].
@@ -47,6 +49,7 @@ pub mod frame;
 pub mod host;
 pub mod info;
 pub mod record;
+pub mod usb;
 
 pub use bytes::{read_u16, read_u32, read_u64};
 pub use crc::crc32;
@@ -69,6 +72,6 @@ pub use host::{
 };
 pub use info::{FirmwareVersion, PinAssignment, PinMap, Signal};
 pub use record::{
-    ChipSelect, Edge, EdgeRecord, NO_TRIGGER_INDEX, OverflowRecord, PowerRecord, RawHeader,
-    RecordKind, RecordPrefix, RecordRef, TransactionHeader, power_flags, tx_flags,
+    ChipSelect, Edge, EdgeRecord, OverflowRecord, PowerRecord, RawHeader, RecordKind, RecordPrefix,
+    RecordRef, TransactionHeader, power_flags, tx_flags,
 };

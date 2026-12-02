@@ -54,6 +54,10 @@ impl<'a> Reader<'a> {
         Ok(u64::from_le_bytes(self.array()?))
     }
 
+    pub(crate) fn i64(&mut self) -> Result<i64, DecodeError> {
+        Ok(i64::from_le_bytes(self.array()?))
+    }
+
     /// The bytes not read yet.
     pub(crate) fn rest(&mut self) -> &'a [u8] {
         let r = &self.buf[self.pos..];
