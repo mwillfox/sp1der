@@ -2,7 +2,7 @@
 //! simulated device. No hardware involved.
 
 use std::path::PathBuf;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 use sp1der_core::model::Record;
 use sp1der_core::sp1cap::Capture;
@@ -271,9 +271,108 @@ fn info_and_device_selection() {
         &["--sim", "--timeout", "0s"],
         &["--sim", "--max-tx", "0"],
         &["--sim", "--trigger", "int"],
+        &["--sim", "--trigger", "cs+2"],
+        &["--sim", "--sim-devices", "+2"],
+        &["--sim", "--sim-clock", "0.0001Hz"],
+        &["--sim", "--sim-tx", "10000001"],
+        &[
+            "--sim",
+            "--sim-overflow-at",
+            "1",
+            "--sim-overflow-lost",
+            "18446744073709551615",
+        ],
+        &["--sim", "--operator", "two\nlines"],
+        &["--sim", "--operator", &"x".repeat(201)],
     ] {
         let run = capture(&out, bad);
         let want = if bad.contains(&"int") { 1 } else { 2 };
         assert_eq!(run.status.code(), Some(want), "{bad:?}: {}", stderr(&run));
     }
+}
+
+#[test]
+fn progress_is_bounded_for_day_long_captures() {
+    let out = TempOut::new("day");
+    // Waiting for a trigger that never fires, for a full day.
+    let run = capture(
+        &out,
+        &[
+            "--sim",
+            "--sim-no-trigger",
+            "--timeout",
+            "24h",
+            "--preview",
+            "0",
+        ],
+    );
+    assert_eq!(run.status.code(), Some(3), "{}", stderr(&run));
+    assert!(stdout(&run).lines().count() < 30, "{}", stdout(&run));
+
+    // Capturing for a full day: one transaction a second.
+    let run = capture(
+        &out,
+        &[
+            "--sim",
+            "--sim-tx",
+            "100000",
+            "--sim-gap",
+            "1s-1s",
+            "--max-tx",
+            "100000",
+            "--max-duration",
+            "24h",
+            "--preview",
+            "0",
+        ],
+    );
+    assert!(run.status.success(), "{}", stderr(&run));
+    let text = stdout(&run);
+    assert!(
+        text.contains("result: complete (duration limit reached)"),
+        "{text}"
+    );
+    let progress = text.lines().filter(|l| l.starts_with("progress:")).count();
+    assert!(progress <= 19, "{text}");
+}
+
+#[test]
+fn stale_output_is_removed_when_nothing_is_captured() {
+    let out = TempOut::new("stale");
+    std::fs::write(&out.0, b"old capture").unwrap();
+    let run = capture(&out, &["--sim", "--sim-no-trigger", "--timeout", "1s"]);
+    assert_eq!(run.status.code(), Some(3), "{}", stderr(&run));
+    assert!(stdout(&run).contains("wrote: nothing (the capture never triggered); removed the old"));
+    assert!(!out.0.exists());
+
+    // A failed arm leaves the file alone.
+    std::fs::write(&out.0, b"old capture").unwrap();
+    let run = capture(&out, &["--sim", "--trigger", "int"]);
+    assert_eq!(run.status.code(), Some(1));
+    assert!(out.0.exists());
+}
+
+#[test]
+fn truncate_at_zero_keeps_no_records() {
+    let out = TempOut::new("trunc0");
+    let run = capture(&out, &["--sim", "--sim-truncate-at", "0"]);
+    assert_eq!(run.status.code(), Some(4), "{}", stderr(&run));
+    assert!(out.read().records.is_empty());
+}
+
+#[test]
+fn closed_stdout_fails_and_keeps_no_file() {
+    let out = TempOut::new("epipe");
+    // Close the read end before the child starts, so its first write fails.
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let run = Command::new(env!("CARGO_BIN_EXE_sp1der"))
+        .args(["capture", "-o", out.s(), "--sim", "--max-tx", "100"])
+        .stdout(writer)
+        .stderr(Stdio::piped())
+        .output()
+        .expect("run sp1der");
+    assert_eq!(run.status.code(), Some(1), "{}", stderr(&run));
+    assert!(stderr(&run).contains("broken pipe"), "{}", stderr(&run));
+    assert!(!out.0.exists());
 }

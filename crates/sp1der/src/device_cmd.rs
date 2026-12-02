@@ -6,16 +6,16 @@ use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use sp1der_core::decode::{self, DecodeFailure, DecodeOptions, format_cs};
 use sp1der_core::device::sim::{SimConfig, SimDevice, SimFaults, SimSource};
 use sp1der_core::device::{
     CaptureEnd, CaptureLimits, CaptureMode, CaptureRequest, CaptureState, Device, OperatorAction,
-    Progress, Trigger, duration_text,
+    Progress, Trigger, duration_text, parse_device_number, validate_operator_prompt,
 };
 use sp1der_core::model::{ChipSelect, Record};
-use sp1der_core::sp1cap::{CaptureReader, CaptureWriter};
+use sp1der_core::sp1cap::{CaptureReader, CaptureWriter, Header};
 use sp1der_core::synth::{FIXTURE_SEED, TrafficConfig};
 
 /// Exit status when the trigger did not fire before `--timeout`.
@@ -49,16 +49,19 @@ pub struct DeviceArgs {
     #[arg(long, default_value = "0,2", value_parser = parse_devices, requires = "sim", help_heading = "Simulator")]
     sim_devices: Devices,
 
-    /// Number of synthetic transactions the simulated bus produces.
+    /// Number of synthetic transactions the simulated bus produces (at most
+    /// 10000000).
     #[arg(
         long,
         default_value_t = 2_000,
+        value_parser = clap::value_parser!(u64).range(0..=SIM_MAX_TX),
         requires = "sim",
         help_heading = "Simulator"
     )]
     sim_tx: u64,
 
-    /// Idle gap between synthetic transactions, MIN-MAX (e.g. 2us-20us).
+    /// Idle gap between synthetic transactions, MIN-MAX (e.g. 2us-20us), at
+    /// most 1s.
     #[arg(long, default_value = "2us-20us", value_parser = parse_gap, requires = "sim", help_heading = "Simulator")]
     sim_gap: (Duration, Duration),
 
@@ -79,11 +82,13 @@ pub struct DeviceArgs {
     )]
     sim_overflow_at: Option<u64>,
 
-    /// Transactions lost in the injected overflow (0: unknown count).
+    /// Transactions lost in the injected overflow (0: unknown count; at
+    /// most 10000000).
     #[arg(
         long,
         value_name = "N",
         default_value_t = 5,
+        value_parser = clap::value_parser!(u64).range(0..=SIM_MAX_TX),
         requires = "sim_overflow_at",
         help_heading = "Simulator faults"
     )]
@@ -99,6 +104,10 @@ pub struct DeviceArgs {
     sim_truncate_at: Option<u64>,
 }
 
+/// Largest `--sim-tx` and `--sim-overflow-lost`, so a simulated capture
+/// does a bounded amount of work.
+const SIM_MAX_TX: u64 = 10_000_000;
+
 /// Parsed `--sim-devices`.
 #[derive(Debug, Clone)]
 pub struct Devices(Vec<ChipSelect>);
@@ -111,8 +120,8 @@ fn parse_devices(s: &str) -> Result<Devices, String> {
             out.push(ChipSelect::NONE);
             continue;
         }
-        match part.parse::<u8>() {
-            Ok(n) if ChipSelect(n) != ChipSelect::NONE => out.push(ChipSelect(n)),
+        match parse_device_number(part) {
+            Some(n) if ChipSelect(n) != ChipSelect::NONE => out.push(ChipSelect(n)),
             _ => {
                 return Err(format!(
                     "expected device numbers 0-254 or \"none\", got {part:?}"
@@ -175,19 +184,26 @@ fn parse_gap(s: &str) -> Result<(Duration, Duration), String> {
 
 fn parse_hz(s: &str) -> Result<u32, String> {
     let lower = s.trim().to_ascii_lowercase();
-    let (num, mult) = if let Some(n) = lower.strip_suffix("mhz") {
+    let (num, mult) = if let Some(n) = lower.strip_suffix("ghz") {
+        (n, 1_000_000_000.0)
+    } else if let Some(n) = lower.strip_suffix("mhz") {
         (n, 1_000_000.0)
     } else if let Some(n) = lower.strip_suffix("khz") {
         (n, 1_000.0)
     } else {
         (lower.strip_suffix("hz").unwrap_or(&lower), 1.0)
     };
-    match num.trim().parse::<f64>() {
-        Ok(v) if v > 0.0 && v * mult <= 1e9 => Ok((v * mult).round() as u32),
+    // Round first, so a tiny value that rounds to 0 Hz is rejected.
+    match num.trim().parse::<f64>().map(|v| (v * mult).round()) {
+        Ok(hz) if (1.0..=1e9).contains(&hz) => Ok(hz as u32),
         _ => Err(format!(
-            "expected a clock like 16MHz (up to 1GHz), got {s:?}"
+            "expected a clock from 1Hz to 1GHz, like 16MHz, got {s:?}"
         )),
     }
+}
+
+fn parse_operator(s: &str) -> Result<String, String> {
+    validate_operator_prompt(s).map(|()| s.to_string())
 }
 
 fn parse_trigger(s: &str) -> Result<Trigger, String> {
@@ -234,11 +250,14 @@ pub struct CaptureArgs {
     max_duration: Duration,
 
     /// The physical step to ask the operator for, e.g. "Power on the
-    /// console with the SD Gecko in slot A".
-    #[arg(long, value_name = "TEXT")]
+    /// console with the SD Gecko in slot A". One line, at most 200
+    /// characters.
+    #[arg(long, value_name = "TEXT", value_parser = parse_operator)]
     operator: Option<String>,
 
-    /// Output .sp1cap file. Written only if the trigger fires.
+    /// Output .sp1cap file. Written only if the trigger fires. An existing
+    /// file is removed once the device is armed, so after the run FILE
+    /// exists only if this run wrote it.
     #[arg(short, long, value_name = "FILE")]
     output: PathBuf,
 
@@ -393,26 +412,179 @@ fn state_rank(s: &CaptureState) -> u8 {
 /// Records taken from the device per drain call.
 const DRAIN_BATCH: usize = 4096;
 
+/// How long one `wait` call may block.
+const WAIT_SLICE: Duration = Duration::from_secs(1);
+
+/// Wall-clock slack on top of `--timeout` plus `--max-duration` before the
+/// host gives up on the device and aborts it.
+const DEADLINE_GRACE: Duration = Duration::from_secs(10);
+
+/// Abort attempts before the host reports that the device did not stop.
+const ABORT_ATTEMPTS: u32 = 3;
+
+/// How long each abort attempt may take.
+const ABORT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Most periodic progress lines per phase (waiting for the trigger,
+/// capturing). State changes add at most 3 more, so a capture prints at
+/// most 19 progress lines whatever its duration.
+const PROGRESS_LINES_PER_PHASE: u32 = 8;
+
+/// Decides which `progress:` lines to print: every state change, plus at
+/// most [`PROGRESS_LINES_PER_PHASE`] evenly spaced lines per phase, on the
+/// device's clock.
+struct ProgressPrinter {
+    trigger_timeout: Duration,
+    max_duration: Duration,
+    rank: u8,
+    phase_lines: u32,
+    last: Duration,
+}
+
+impl ProgressPrinter {
+    fn new(trigger_timeout: Duration, max_duration: Duration) -> Self {
+        ProgressPrinter {
+            trigger_timeout,
+            max_duration,
+            rank: 0,
+            phase_lines: 0,
+            last: Duration::ZERO,
+        }
+    }
+
+    fn should_print(&mut self, p: &Progress) -> bool {
+        let rank = state_rank(&p.state);
+        if rank != self.rank {
+            self.rank = rank;
+            self.phase_lines = 0;
+            self.last = p.elapsed;
+            return true;
+        }
+        let phase = match p.state {
+            CaptureState::Capturing => self.max_duration,
+            _ => self.trigger_timeout,
+        };
+        let every = (phase / PROGRESS_LINES_PER_PHASE).max(WAIT_SLICE);
+        if self.phase_lines < PROGRESS_LINES_PER_PHASE && p.elapsed >= self.last + every {
+            self.phase_lines += 1;
+            self.last = p.elapsed;
+            return true;
+        }
+        false
+    }
+}
+
+/// Abort the device, retrying a bounded number of times. Succeeds only once
+/// the device reports the capture finished.
+fn abort_bounded(dev: &mut dyn Device) -> Result<Progress, String> {
+    let mut last = String::new();
+    for _ in 0..ABORT_ATTEMPTS {
+        match dev.abort(ABORT_TIMEOUT) {
+            Ok(p) if p.is_finished() => return Ok(p),
+            Ok(p) => last = format!("still {}", p.line()),
+            Err(e) => last = e.to_string(),
+        }
+    }
+    Err(format!(
+        "device did not stop after {ABORT_ATTEMPTS} abort attempts ({last}); the capture may still be running on the device"
+    ))
+}
+
+/// The output file of one capture. It exists only once the capture has
+/// triggered, and is removed again if the run fails before it is finished.
+struct OutputFile<'a> {
+    path: &'a Path,
+    writer: Option<CaptureWriter<BufWriter<File>>>,
+    created: bool,
+    done: bool,
+}
+
+impl OutputFile<'_> {
+    fn path_err(&self, e: impl std::fmt::Display, kind: io::ErrorKind) -> io::Error {
+        io::Error::new(kind, format!("{}: {e}", self.path.display()))
+    }
+
+    fn create(&mut self, header: &Header) -> io::Result<()> {
+        let file = File::create(self.path).map_err(|e| self.path_err(&e, e.kind()))?;
+        let w = CaptureWriter::new(BufWriter::new(file), header)
+            .map_err(|e| self.path_err(e, io::ErrorKind::Other))?;
+        self.writer = Some(w);
+        self.created = true;
+        Ok(())
+    }
+
+    /// Finish the file. Returns whether one was written.
+    fn finish(&mut self) -> io::Result<bool> {
+        let Some(w) = self.writer.take() else {
+            return Ok(false);
+        };
+        w.finish()
+            .map_err(|e| self.path_err(e, io::ErrorKind::Other))?
+            .flush()
+            .map_err(|e| self.path_err(&e, e.kind()))?;
+        self.done = true;
+        Ok(true)
+    }
+
+    /// Remove an unfinished file after a failure.
+    fn discard(&mut self) {
+        self.writer = None;
+        if self.created && !self.done {
+            let _ = std::fs::remove_file(self.path);
+        }
+    }
+}
+
 /// `sp1der capture`.
+///
+/// On any failure after arming (a device error, a host-side deadline, a
+/// write error, or stdout closing), the device is aborted (bounded), an
+/// unfinished output file is removed, and the exit status is 1.
 pub fn run_capture(args: &CaptureArgs) -> ExitCode {
-    match capture(args) {
-        Ok(code) => code,
-        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
+    let mut dev = match open_device(&args.device) {
+        Ok(d) => d,
         Err(e) => {
             eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut file = OutputFile {
+        path: &args.output,
+        writer: None,
+        created: false,
+        done: false,
+    };
+    let mut stopped = false;
+    let result = capture(args, &mut dev, &mut file, &mut stopped);
+    match result {
+        Ok(code) => code,
+        Err(e) => {
+            if !stopped && let Err(abort) = abort_bounded(&mut dev) {
+                eprintln!("error: {abort}");
+            }
+            file.discard();
+            if e.kind() == io::ErrorKind::BrokenPipe {
+                eprintln!("error: output closed (broken pipe)");
+            } else {
+                eprintln!("error: {e}");
+            }
+            if !file.done {
+                eprintln!("error: capture stopped; no file kept");
+            }
             ExitCode::FAILURE
         }
     }
 }
 
-fn capture(args: &CaptureArgs) -> io::Result<ExitCode> {
-    let mut dev = match open_device(&args.device) {
-        Ok(d) => d,
-        Err(e) => {
-            eprintln!("error: {e}");
-            return Ok(ExitCode::FAILURE);
-        }
-    };
+/// The capture flow. `stopped` is set once the device needs no abort
+/// (never armed, finished, or abort already attempted).
+fn capture(
+    args: &CaptureArgs,
+    dev: &mut dyn Device,
+    file: &mut OutputFile<'_>,
+    stopped: &mut bool,
+) -> io::Result<ExitCode> {
+    *stopped = true;
     let req = CaptureRequest {
         mode: CaptureMode::Protocol,
         trigger: args.trigger.clone(),
@@ -428,7 +600,7 @@ fn capture(args: &CaptureArgs) -> io::Result<ExitCode> {
     writeln!(
         out,
         "device: {} ({})  trigger={}  timeout={}  max-tx={}  max-duration={}",
-        info.name,
+        info.display_name(),
         info.transport,
         req.trigger,
         duration_text(req.trigger_timeout),
@@ -442,81 +614,35 @@ fn capture(args: &CaptureArgs) -> io::Result<ExitCode> {
             return Ok(ExitCode::FAILURE);
         }
     };
+    *stopped = false;
+
+    // FILE exists after the run only if this run wrote it: a file left by
+    // an earlier run must not pass for this capture's result.
+    let removed_stale = match std::fs::remove_file(file.path) {
+        Ok(()) => true,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(e) => return Err(file.path_err(&e, e.kind())),
+    };
     print_operator_action(&mut out, &armed.operator_action)?;
 
-    // Every wait is bounded, and so is the whole loop: the device must
-    // finish within the trigger timeout plus the capture duration, plus a
-    // grace period, or the host aborts it.
-    let slice = Duration::from_secs(1);
-    let grace = Duration::from_secs(10);
-    let overall = args.timeout + args.max_duration + grace;
-    let report_every = (args.timeout / 8).max(Duration::from_secs(5));
-    let mut last_report = Duration::ZERO;
-    let mut last_rank = 0;
-    let mut writer: Option<CaptureWriter<BufWriter<File>>> = None;
+    let deadline = args.timeout + args.max_duration + DEADLINE_GRACE;
+    let mut printer = ProgressPrinter::new(args.timeout, args.max_duration);
     let mut tally = Tally::default();
-    let mut waited = Duration::ZERO;
-    let progress: Progress = loop {
-        let mut p = match dev.wait(slice) {
-            Ok(p) => p,
-            Err(e) => {
-                eprintln!("error: wait failed: {e}");
-                let _ = dev.abort();
-                return Ok(ExitCode::FAILURE);
-            }
-        };
-        waited += slice;
-        if waited > overall && !p.is_finished() {
-            eprintln!(
-                "error: device did not finish within {}; aborting",
-                duration_text(overall)
-            );
-            p = dev.abort().unwrap_or(p);
-        }
-        if writer.is_none()
-            && let Some(header) = dev.capture_header()
-        {
-            let file = File::create(&args.output)
-                .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", args.output.display())))?;
-            writer =
-                Some(CaptureWriter::new(BufWriter::new(file), &header).map_err(io::Error::other)?);
-        }
-        if let Some(w) = writer.as_mut() {
-            loop {
-                let batch = dev.take_records(DRAIN_BATCH);
-                if batch.is_empty() {
-                    break;
-                }
-                for r in &batch {
-                    tally.add(r);
-                    w.write_record(r).map_err(io::Error::other)?;
-                }
-            }
-        }
-        let rank = state_rank(&p.state);
-        if rank != last_rank || p.elapsed >= last_report + report_every {
-            writeln!(out, "progress: {}", p.line())?;
-            last_rank = rank;
-            last_report = p.elapsed;
-        }
-        if p.is_finished() {
-            break p;
-        }
-    };
+    let progress = drive(
+        dev,
+        file,
+        &mut out,
+        &mut printer,
+        &mut tally,
+        deadline,
+        stopped,
+    )?;
+    *stopped = true;
 
     let CaptureState::Finished(end) = &progress.state else {
-        unreachable!("loop exits only when finished");
+        unreachable!("drive returns only when finished");
     };
-    let wrote = match writer {
-        Some(w) => {
-            w.finish()
-                .map_err(io::Error::other)?
-                .flush()
-                .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", args.output.display())))?;
-            true
-        }
-        None => false,
-    };
+    let wrote = file.finish()?;
 
     writeln!(out, "result: {end}")?;
     writeln!(
@@ -547,6 +673,12 @@ fn capture(args: &CaptureArgs) -> io::Result<ExitCode> {
         if args.preview > 0 {
             preview(&mut out, &args.output, args.preview)?;
         }
+    } else if removed_stale {
+        writeln!(
+            out,
+            "wrote: nothing (the capture never triggered); removed the old {}",
+            args.output.display()
+        )?;
     } else {
         writeln!(out, "wrote: nothing (the capture never triggered)")?;
     }
@@ -580,6 +712,58 @@ fn capture(args: &CaptureArgs) -> io::Result<ExitCode> {
             ExitCode::FAILURE
         }
     })
+}
+
+/// Wait for the device in bounded slices, writing records as they arrive,
+/// until the capture finishes. If it has not finished `deadline` after the
+/// call (wall clock), abort it; if that fails too, return an error.
+fn drive(
+    dev: &mut dyn Device,
+    file: &mut OutputFile<'_>,
+    out: &mut impl Write,
+    printer: &mut ProgressPrinter,
+    tally: &mut Tally,
+    deadline: Duration,
+    stopped: &mut bool,
+) -> io::Result<Progress> {
+    let started = Instant::now();
+    loop {
+        let mut p = dev
+            .wait(WAIT_SLICE)
+            .map_err(|e| io::Error::other(format!("wait failed: {e}")))?;
+        if !p.is_finished() && started.elapsed() > deadline {
+            eprintln!(
+                "error: device did not finish within {} (wall clock); aborting",
+                duration_text(deadline)
+            );
+            *stopped = true;
+            p = abort_bounded(dev).map_err(io::Error::other)?;
+        }
+        if file.writer.is_none()
+            && let Some(header) = dev.capture_header()
+        {
+            file.create(&header)?;
+        }
+        if let Some(w) = file.writer.as_mut() {
+            loop {
+                let batch = dev.take_records(DRAIN_BATCH);
+                if batch.is_empty() {
+                    break;
+                }
+                for r in &batch {
+                    tally.add(r);
+                    w.write_record(r)
+                        .map_err(|e| io::Error::other(format!("{}: {e}", file.path.display())))?;
+                }
+            }
+        }
+        if printer.should_print(&p) {
+            writeln!(out, "progress: {}", p.line())?;
+        }
+        if p.is_finished() {
+            return Ok(p);
+        }
+    }
 }
 
 /// Decode the first lines of the written file. This also proves the file
@@ -627,7 +811,10 @@ mod tests {
         assert_eq!(parse_hz("16MHz"), Ok(16_000_000));
         assert_eq!(parse_hz("500kHz"), Ok(500_000));
         assert_eq!(parse_hz("4000000"), Ok(4_000_000));
+        assert_eq!(parse_hz("1GHz"), Ok(1_000_000_000));
         assert!(parse_hz("0").is_err());
+        assert!(parse_hz("0.0001Hz").is_err());
+        assert!(parse_hz("1.1GHz").is_err());
         assert_eq!(
             parse_gap("2us-20us"),
             Ok((Duration::from_micros(2), Duration::from_micros(20)))
@@ -638,5 +825,142 @@ mod tests {
             vec![ChipSelect(0), ChipSelect::NONE]
         );
         assert!(parse_devices("255").is_err());
+        assert!(parse_devices("+2").is_err());
+    }
+
+    /// A device that never finishes; abort fails unless `abort_works`.
+    struct Stuck {
+        abort_works: bool,
+        aborts: u32,
+        finished: bool,
+    }
+
+    impl Device for Stuck {
+        fn info(&self) -> sp1der_core::device::DeviceInfo {
+            unimplemented!()
+        }
+        fn arm(
+            &mut self,
+            _: &CaptureRequest,
+        ) -> Result<sp1der_core::device::Armed, sp1der_core::device::DeviceError> {
+            unimplemented!()
+        }
+        fn wait(&mut self, _: Duration) -> Result<Progress, sp1der_core::device::DeviceError> {
+            Ok(self.progress())
+        }
+        fn take_records(&mut self, _: usize) -> Vec<Record> {
+            Vec::new()
+        }
+        fn capture_header(&self) -> Option<Header> {
+            None
+        }
+        fn abort(&mut self, _: Duration) -> Result<Progress, sp1der_core::device::DeviceError> {
+            self.aborts += 1;
+            if self.abort_works {
+                self.finished = true;
+                Ok(self.progress())
+            } else {
+                Err(sp1der_core::device::DeviceError::Timeout(
+                    "no answer".into(),
+                ))
+            }
+        }
+    }
+
+    impl Stuck {
+        fn progress(&self) -> Progress {
+            Progress {
+                state: if self.finished {
+                    CaptureState::Finished(CaptureEnd::Aborted)
+                } else {
+                    CaptureState::WaitingForTrigger
+                },
+                elapsed: Duration::ZERO,
+                triggered_after: None,
+                transactions: 0,
+                overflows: 0,
+                lost_transactions: 0,
+                overflows_unknown_count: 0,
+                pending_records: 0,
+            }
+        }
+    }
+
+    fn drive_stuck(dev: &mut Stuck) -> (io::Result<Progress>, bool) {
+        let path = PathBuf::from("unused.sp1cap");
+        let mut file = OutputFile {
+            path: &path,
+            writer: None,
+            created: false,
+            done: false,
+        };
+        let mut out = Vec::new();
+        let mut printer = ProgressPrinter::new(Duration::from_secs(1), Duration::from_secs(1));
+        let mut stopped = false;
+        let r = drive(
+            dev,
+            &mut file,
+            &mut out,
+            &mut printer,
+            &mut Tally::default(),
+            Duration::ZERO,
+            &mut stopped,
+        );
+        (r, stopped)
+    }
+
+    #[test]
+    fn host_deadline_aborts_a_stuck_device() {
+        let mut dev = Stuck {
+            abort_works: true,
+            aborts: 0,
+            finished: false,
+        };
+        let (r, stopped) = drive_stuck(&mut dev);
+        assert_eq!(
+            r.unwrap().state,
+            CaptureState::Finished(CaptureEnd::Aborted)
+        );
+        assert!(stopped);
+        assert_eq!(dev.aborts, 1);
+    }
+
+    #[test]
+    fn failed_aborts_are_bounded_and_reported() {
+        let mut dev = Stuck {
+            abort_works: false,
+            aborts: 0,
+            finished: false,
+        };
+        let (r, stopped) = drive_stuck(&mut dev);
+        let e = r.unwrap_err().to_string();
+        assert!(e.contains("did not stop after 3 abort attempts"), "{e}");
+        assert!(e.contains("no answer"), "{e}");
+        assert!(stopped);
+        assert_eq!(dev.aborts, ABORT_ATTEMPTS);
+    }
+
+    #[test]
+    fn progress_lines_are_bounded_per_phase() {
+        let day = Duration::from_secs(24 * 3600);
+        let mut printer = ProgressPrinter::new(day, day);
+        let mut p = Stuck {
+            abort_works: true,
+            aborts: 0,
+            finished: false,
+        }
+        .progress();
+        let mut lines = 0;
+        for state in [CaptureState::WaitingForTrigger, CaptureState::Capturing] {
+            p.state = state;
+            for _ in 0..day.as_secs() {
+                p.elapsed += Duration::from_secs(1);
+                lines += u32::from(printer.should_print(&p));
+            }
+        }
+        p.state = CaptureState::Finished(CaptureEnd::Aborted);
+        lines += u32::from(printer.should_print(&p));
+        assert!(lines <= 3 + 2 * PROGRESS_LINES_PER_PHASE, "{lines}");
+        assert!(lines >= 2 * PROGRESS_LINES_PER_PHASE, "{lines}");
     }
 }
