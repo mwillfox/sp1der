@@ -9,11 +9,14 @@ Facts about the EXI bus that this design depends on are tracked separately, with
 
 ## Hardware: the SP1der dev board
 
-The board plugs into SP1 with no console modification. A single USB-C cable runs from the back of the console to the host. It carries captures, DUT flashing and debugging, and DUT logs.
+The board plugs into SP1 with no console modification. A single USB-C cable runs from the board to the host. It carries captures, DUT flashing and debugging, and DUT logs.
 
 ### Board blocks
 
-- **SP1 edge connector and outline.** Board thickness, outline, gold fingers and orientation marking come from open SP1 board designs (see [exi-facts.md](exi-facts.md#edge-connector-geometry)), then get checked on a real console. The open designs have no keying notch and give no bevel data. The board may extend out of the back of the console so the modules sit outside the bay.
+- **SP1 edge connector and outline.** Board thickness, outline, gold fingers and orientation marking come from open SP1 board designs (see [exi-facts.md](exi-facts.md#edge-connector-geometry)), then get checked on a real console. The open designs have no keying notch and give no bevel data.
+- **Mechanical envelope.** SP1 is the longest port on the underside of the console, under its front right. Nothing may protrude from the back or the sides of the console.
+  - **Analyzer section:** must fit entirely within the SP1 bay's footprint and height allowance, with its USB connector where a Broadband Adapter's network jack sits. The bay dimensions are still to be measured.
+  - **DUT section:** a socketed DUT is expected to be taller than the bay allows, so it may stand proud of the console's underside. With a DUT fitted, the console is used standing on its side. Without a DUT, the console sits flat as normal.
 - **Analyzer.** A castellated RP2350 module with USB-C, soldered down. It is powered from USB only, so it runs while the console is off, can capture from the moment the console powers on, and never loads the console's 3.3 V rail. A bare RP2350 is a possible v2.
 - **Tap buffer.** A 74LVC244A with power-off isolation (Ioff), powered from the analyzer's 3.3 V. Series resistors (about 33 to 100 Ω, tuned on the bench) sit next to the edge connector to keep stubs short.
   - **Channels:** CLK, DO, DI, CS, INT, EXTIN, plus two spares.
@@ -32,7 +35,8 @@ Rough parts cost is $30 to $35 per board, before the DUT. Verify at layout time.
 **Rejected:**
 - fly-wires inside the console (requires modifying it);
 - the Hi-Speed Port (not on the EXI bus);
-- a memory-card-slot passthrough board (no source for the receptacle).
+- a memory-card-slot passthrough board (no source for the receptacle);
+- modules hanging out of the back or sides of the console (see the mechanical envelope above).
 
 **Planned for v1.1:** 4-wire JTAG on the DUT port (SWCLK/TCK, SWDIO/TMS, and the 2 reserved pins as TDI/TDO), to flash and debug ESP32 and FPGA DUTs.
 
@@ -143,7 +147,7 @@ M0 and M1 need no console. M2 can run alongside them.
 | M4 | First real captures, with no DUT fitted | A device-ID probe of SP1 is captured from Swiss at startup (the PAL 1.0 IPL's startup code doesn't probe SP1; Swiss, built on libogc2, sends 2 to 4 probes; see [exi-facts.md](exi-facts.md#device-id-probe-and-bba-detection)), and the real EXI clock is measured. Boot ROM and SD Gecko (slot A) reads are captured, and the SD reads match a known file. |
 | M5 | Agent loop and release: MCP server, a Claude Code skill, and `AGENTS.md` updated with MCP and hardware-in-the-loop usage | Claude Code runs flash DUT, arm, operator prompt, wait, decode and compare, with no help beyond the power switch. Tag v0.1. |
 | M5b | Browser GUI | With only Chrome, a live capture of the SP1 device-ID probe is visible, and Firefox opens the saved file |
-| M6 | Enclosure and repeatable assembly, after M3 confirms the board outline | Every assembled unit passes `factory-test`, and the printed enclosure fits a console without sanding |
+| M6 | Enclosure and repeatable assembly, after M3 confirms the board outline | Every assembled unit passes `factory-test`. The printed enclosure fits a console without sanding, nothing protrudes from the back or sides, and the console sits flat with no DUT fitted. |
 
 ## Risks and open questions
 
