@@ -77,7 +77,9 @@ The host and WASM crates share the root Cargo workspace. The firmware is a separ
 | `sp1der-web` | Browser GUI: `sp1der-core` compiled to WASM, as a static site. |
 | `sp1der-py` (later, optional) | PyO3 bindings, only if users ask. |
 
-### CLI (planned)
+### CLI
+
+`decode`, `info` and `capture` exist. USB devices don't yet: `info` and `capture` take `--sim` (synthetic traffic) or `--sim-replay FILE`. The other commands are planned.
 
 ```
 sp1der info                                   # firmware, pin map, clock, buffer size
@@ -98,6 +100,21 @@ Example decoded output (an illustrative format, not real data):
 #0014  +1.215ms  cs2  x37 identical, next at +3.410ms
 ```
 
+`sp1der capture` prints the operator action, progress lines, and a bounded summary with a 10-line decoded preview. Progress lines appear on each state change and at most 8 more per phase (waiting, capturing), so a run prints at most 19 whatever its duration. It exits with 0 when complete with no data lost, 3 on trigger timeout (no file written), 4 when the stream breaks off (the file keeps what arrived), and 5 when the capture completed but lost data to overflow (the file keeps everything received, including the overflow records). Overflow fails loudly so a lossy capture is never mistaken for a clean one; a stream that breaks off reports 4 even if it also overflowed. Any other failure, including stdout closing, exits with 1. A failure during the capture aborts the device and removes the unfinished file; if stdout closes during the summary, the finished file is kept. `-o` must not be a directory or the `--sim-replay` input (exit 2). An existing `-o` file is removed once the device is armed, so after a run the file exists only if that run wrote it.
+
+`--max-duration` (default 60 s) bounds the capture after the trigger, so the whole run is bounded by `--timeout` plus `--max-duration`. The host enforces that on the wall clock too: if the device has not finished 10 s after that, the host aborts it (3 attempts, 5 s each) and reports a device that will not stop as an error.
+
+### Device interface
+
+`sp1der_core::device` defines the host-side interface every capture backend implements ([decision 16](decisions.md)):
+
+- **`Device`**: `info`, `arm(CaptureRequest)`, `wait(timeout)` returning `Progress`, `take_records(max)`, `capture_header`, `abort(timeout)`. No call blocks past its timeout. `wait` is the only call that reads the transport, so stream errors surface there; `take_records` only drains what `wait` received. `info` cannot fail: a USB backend reads the device info once when it opens the device and caches it.
+- **`CaptureRequest`**: mode, trigger (`now`, `cs`, `csN`, `pattern:HEX[@N]`, `int`), trigger timeout (required), limits (max transactions, max duration), and an optional operator prompt.
+- **`OperatorAction`**: returned by `arm`. Kind, whether a human is required, a one-sentence instruction, notes, and the deadline. The MCP `arm_capture` tool returns it verbatim as `operator_action`.
+- **Results**: records are the `.sp1cap` `Record`s (transactions and overflow records). A capture ends as complete (limit or end of data), trigger timeout, aborted, or truncated (stream broke off).
+- **Backends**: `device::sim::SimDevice` replays a capture or generates synthetic traffic on a virtual clock, with injectable faults. Each `wait` handles at most 65,536 records, so dense traffic can't make one call run long. The USB backend will translate the `sp1der-proto` protocol (issue #6) into the same types.
+- **Host-native only.** The trait is synchronous, so it fits the CLI and the MCP server (on a blocking thread) but cannot be implemented over WebUSB, where every transfer is a promise and the page must never block. The browser GUI will drive a sans-IO capture state machine instead: the page awaits WebUSB transfers and feeds the bytes in, and the same domain types come out. A USB backend for the CLI can then wrap that state machine around a blocking `nusb` transport. This split is planned, not built.
+
 ### Other host pieces
 
 - **Capture file (`.sp1cap`).** A versioned header (pin map, speeds, firmware version), then binary transaction records. Specified in [sp1cap-format.md](sp1cap-format.md). It can be exported to VCD/sigrok for PulseView. Committed sample captures let everything be tested without hardware.
@@ -114,7 +131,7 @@ Example decoded output (an illustrative format, not real data):
 
 ### MCP server
 
-- **Tools:** `device_info`, `selftest`, `arm_capture`, `wait_capture` (with a timeout), `decode` (filters and paging), `measure_timing`, `diff_trace`, `flash_dut`, `dut_log`, `dut_power`.
+- **Tools:** `device_info`, `selftest`, `arm_capture`, `wait_capture` (with a timeout; maps to `Device::wait`), `decode` (filters and paging), `measure_timing`, `diff_trace`, `flash_dut`, `dut_log`, `dut_power`.
 - **Physical steps.** `arm_capture` returns a structured `operator_action`, for example "Power on the console with the SD Gecko in slot A". The agent shows it to the human, then calls `wait_capture`.
 
 ### Browser GUI (`sp1der-web`)
