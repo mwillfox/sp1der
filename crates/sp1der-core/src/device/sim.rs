@@ -17,6 +17,11 @@
 //!
 //! [`SimFaults`] injects the failures the real board can have: a trigger
 //! that never fires, an overflow, and a stream that breaks off.
+//!
+//! Work per call is bounded: one [`Device::wait`] takes at most
+//! [`STEP_MAX_RECORDS`] source records, then returns early with virtual
+//! time advanced only as far as the last of them. So dense traffic (a zero
+//! gap) cannot make a single call run long or buffer without bound.
 
 use std::collections::VecDeque;
 use std::vec;
@@ -72,8 +77,11 @@ pub struct SimFaults {
     /// [`SimFaults::overflow_lost`] transactions and report them in an
     /// overflow record.
     pub overflow_at: Option<u64>,
-    /// Transactions dropped by the injected overflow. 0 drops one and
-    /// reports the count as unknown.
+    /// Transactions dropped by the injected overflow, at most
+    /// [`MAX_OVERFLOW_LOST`] (larger values are clamped). 0 drops one and
+    /// reports the count as unknown. Only transactions are dropped:
+    /// overflow and unknown records from a replayed source that arrive
+    /// while dropping are kept, after the injected overflow record.
     pub overflow_lost: u64,
     /// After this many captured records, the stream breaks off
     /// ([`CaptureEnd::Truncated`]).
@@ -104,6 +112,12 @@ impl SimConfig {
 
 /// Maximum length of the `source` header string the simulator writes.
 const SOURCE_MAX_CHARS: usize = 200;
+
+/// Most source records one [`Device::wait`] call takes.
+pub const STEP_MAX_RECORDS: u64 = 65_536;
+
+/// Largest [`SimFaults::overflow_lost`]: what an overflow record can hold.
+pub const MAX_OVERFLOW_LOST: u64 = u32::MAX as u64;
 
 /// The simulated device. See the module docs.
 #[derive(Debug)]
@@ -208,6 +222,23 @@ struct Run {
     lost_transactions: u64,
     overflows_unknown_count: u64,
     overflow_injected: bool,
+    /// The injected overflow while it is dropping transactions.
+    dropping: Option<OverflowDrop>,
+}
+
+/// An injected overflow in progress.
+#[derive(Debug)]
+struct OverflowDrop {
+    /// Timestamp of the first dropped transaction, relative to the
+    /// trigger.
+    timestamp_ns: u64,
+    /// Transactions dropped so far.
+    dropped: u64,
+    /// Transactions to drop.
+    want: u64,
+    /// Non-transaction records that arrived while dropping, kept to follow
+    /// the overflow record.
+    held: Vec<Record>,
 }
 
 fn ns(d: Duration) -> u64 {
@@ -241,7 +272,41 @@ impl Run {
     }
 
     fn finish(&mut self, end: CaptureEnd) {
+        self.end_drop();
         self.state = CaptureState::Finished(end);
+    }
+
+    /// Emit the injected overflow record (with the number actually
+    /// dropped) and the records held back while dropping.
+    fn end_drop(&mut self) {
+        let Some(d) = self.dropping.take() else {
+            return;
+        };
+        let lost = if self.faults.overflow_lost == 0 {
+            0
+        } else {
+            u32::try_from(d.dropped).unwrap_or(u32::MAX)
+        };
+        self.push(Record::Overflow(OverflowRecord {
+            timestamp_ns: d.timestamp_ns,
+            lost,
+        }));
+        for r in d.held {
+            self.push(r);
+        }
+    }
+
+    /// Whether the injected stream break is due; if so, finish with it.
+    fn truncate_due(&mut self) -> bool {
+        match self.faults.truncate_after {
+            Some(n) if self.records_captured >= n => {
+                self.finish(CaptureEnd::Truncated {
+                    detail: format!("simulated stream break after {n} records"),
+                });
+                true
+            }
+            _ => false,
+        }
     }
 
     fn rebase(&self, arrival: u64) -> u64 {
@@ -276,30 +341,28 @@ impl Run {
                 .is_some_and(|n| self.transactions >= n)
         {
             self.overflow_injected = true;
-            let want = self.faults.overflow_lost.max(1);
-            let mut dropped = 1;
-            while dropped < want {
-                match self.take() {
-                    Some((_, Record::Transaction(_))) => dropped += 1,
-                    Some(_) => {}
-                    None => break,
-                }
-            }
-            let lost = if self.faults.overflow_lost == 0 {
-                0
-            } else {
-                u32::try_from(dropped).unwrap_or(u32::MAX)
-            };
-            self.push(Record::Overflow(OverflowRecord {
+            self.dropping = Some(OverflowDrop {
                 timestamp_ns: ts,
-                lost,
-            }));
-            return;
+                dropped: 0,
+                want: self.faults.overflow_lost.clamp(1, MAX_OVERFLOW_LOST),
+                held: Vec::new(),
+            });
         }
         match &mut record {
             Record::Transaction(t) => t.timestamp_ns = ts,
             Record::Overflow(o) => o.timestamp_ns = ts,
             Record::Unknown { .. } => {}
+        }
+        if let Some(d) = self.dropping.as_mut() {
+            if is_tx {
+                d.dropped += 1;
+                if d.dropped >= d.want {
+                    self.end_drop();
+                }
+            } else {
+                d.held.push(record);
+            }
+            return;
         }
         self.push(record);
     }
@@ -307,7 +370,12 @@ impl Run {
     fn step(&mut self, timeout_ns: u64) {
         let deadline = self.now_ns.saturating_add(timeout_ns);
         let trigger_deadline = ns(self.req.trigger_timeout);
+        let mut budget = STEP_MAX_RECORDS;
         loop {
+            if budget == 0 {
+                // Return early; virtual time stays at the last record.
+                return;
+            }
             match self.state {
                 CaptureState::WaitingForTrigger => {
                     let limit = deadline.min(trigger_deadline);
@@ -321,9 +389,13 @@ impl Run {
                     match next {
                         Some(a) if a <= limit => {
                             let Some((a, r)) = self.take() else { return };
+                            budget -= 1;
                             if !self.faults.no_trigger && self.req.trigger.matches(&r) {
                                 self.trigger_at_ns = Some(a);
                                 self.state = CaptureState::Capturing;
+                                if self.truncate_due() {
+                                    return;
+                                }
                                 self.capture(a, r);
                                 if self.transactions >= self.req.limits.max_transactions {
                                     self.finish(CaptureEnd::Complete(StopReason::MaxTransactions));
@@ -341,12 +413,7 @@ impl Run {
                     }
                 }
                 CaptureState::Capturing => {
-                    if let Some(n) = self.faults.truncate_after
-                        && self.records_captured >= n
-                    {
-                        self.finish(CaptureEnd::Truncated {
-                            detail: format!("simulated stream break after {n} records"),
-                        });
+                    if self.truncate_due() {
                         return;
                     }
                     let capture_deadline = match self.req.limits.max_duration {
@@ -365,6 +432,7 @@ impl Run {
                         }
                         Some(a) if a <= limit => {
                             let Some((a, r)) = self.take() else { return };
+                            budget -= 1;
                             self.capture(a, r);
                             if self.transactions >= self.req.limits.max_transactions {
                                 self.finish(CaptureEnd::Complete(StopReason::MaxTransactions));
@@ -461,6 +529,7 @@ impl Device for SimDevice {
             lost_transactions: 0,
             overflows_unknown_count: 0,
             overflow_injected: false,
+            dropping: None,
         };
         if req.trigger == Trigger::Immediate && !run.faults.no_trigger {
             run.trigger_at_ns = Some(0);
@@ -505,7 +574,8 @@ impl Device for SimDevice {
         })
     }
 
-    fn abort(&mut self) -> Result<Progress, DeviceError> {
+    /// Stops at once; the timeout is not needed.
+    fn abort(&mut self, _timeout: Duration) -> Result<Progress, DeviceError> {
         let run = self.run.as_mut().ok_or(DeviceError::NotArmed)?;
         if !matches!(run.state, CaptureState::Finished(_)) {
             run.finish(CaptureEnd::Aborted);
@@ -663,6 +733,112 @@ mod tests {
     }
 
     #[test]
+    fn injected_overflow_keeps_replayed_non_transactions() {
+        let tx = |ts| Record::tx(ts, 0, ChipSelect(0), &[1], &[]);
+        let unknown = Record::Unknown {
+            kind: 0x7f,
+            body: vec![1, 2],
+        };
+        let replayed_overflow = Record::Overflow(OverflowRecord {
+            timestamp_ns: 35,
+            lost: 2,
+        });
+        let records = vec![
+            tx(0),
+            tx(10),
+            tx(20),
+            unknown.clone(),
+            tx(30),
+            replayed_overflow.clone(),
+            tx(40),
+            tx(50),
+        ];
+        let mut cfg = SimConfig {
+            source: SimSource::Replay {
+                header: Header::default(),
+                records,
+                error: None,
+            },
+            operator_delay: Duration::ZERO,
+            faults: SimFaults::default(),
+        };
+        cfg.faults.overflow_at = Some(1);
+        cfg.faults.overflow_lost = 3;
+        let mut dev = SimDevice::new(cfg);
+        dev.arm(&CaptureRequest::new(Trigger::Immediate, secs(1)))
+            .unwrap();
+        let (p, got) = run_to_end(&mut dev);
+        // tx(10), tx(20) and tx(30) are dropped; the unknown and the
+        // replayed overflow record follow the injected one.
+        assert_eq!(
+            got,
+            vec![
+                tx(0),
+                Record::Overflow(OverflowRecord {
+                    timestamp_ns: 10,
+                    lost: 3
+                }),
+                unknown,
+                replayed_overflow,
+                tx(40),
+                tx(50),
+            ]
+        );
+        assert_eq!(p.overflows, 2);
+        assert_eq!(p.lost_transactions, 5);
+    }
+
+    #[test]
+    fn injected_overflow_ending_with_the_source_reports_what_was_dropped() {
+        let mut cfg = synthetic(10);
+        cfg.faults.overflow_at = Some(5);
+        cfg.faults.overflow_lost = u64::MAX;
+        let mut dev = SimDevice::new(cfg);
+        dev.arm(&CaptureRequest::new(Trigger::Immediate, secs(1)))
+            .unwrap();
+        let (p, records) = run_to_end(&mut dev);
+        assert_eq!(p.lost_transactions, 5);
+        assert!(matches!(
+            records.last(),
+            Some(Record::Overflow(OverflowRecord { lost: 5, .. }))
+        ));
+    }
+
+    #[test]
+    fn truncate_at_zero_keeps_nothing() {
+        let mut cfg = synthetic(100);
+        cfg.faults.truncate_after = Some(0);
+        let mut dev = SimDevice::new(cfg);
+        dev.arm(&CaptureRequest::new(Trigger::CsFall(None), secs(1)))
+            .unwrap();
+        let (p, records) = run_to_end(&mut dev);
+        assert!(matches!(
+            p.state,
+            CaptureState::Finished(CaptureEnd::Truncated { .. })
+        ));
+        assert!(records.is_empty());
+        assert!(dev.capture_header().is_some());
+    }
+
+    #[test]
+    fn one_wait_takes_a_bounded_number_of_records() {
+        let mut dev = SimDevice::new(SimConfig::synthetic(TrafficConfig {
+            transactions: STEP_MAX_RECORDS * 3,
+            gap_ns: (0, 0),
+            ..TrafficConfig::default()
+        }));
+        let mut req = CaptureRequest::new(Trigger::Immediate, secs(1));
+        req.limits.max_transactions = u64::MAX;
+        dev.arm(&req).unwrap();
+        let p = dev.wait(secs(3600)).unwrap();
+        assert_eq!(p.state, CaptureState::Capturing);
+        assert_eq!(p.pending_records, STEP_MAX_RECORDS);
+        let (p, records) = run_to_end(&mut dev);
+        assert!(p.is_finished());
+        assert_eq!(records.len() as u64, STEP_MAX_RECORDS * 3);
+    }
+
+    #[test]
     fn replay_is_record_for_record_identical() {
         let cap = synth::generate(synth::FIXTURE_SEED);
         let mut dev = SimDevice::new(SimConfig {
@@ -723,7 +899,7 @@ mod tests {
         let req = CaptureRequest::new(Trigger::CsFall(None), secs(10));
         dev.arm(&req).unwrap();
         assert_eq!(dev.arm(&req), Err(DeviceError::Busy));
-        let p = dev.abort().unwrap();
+        let p = dev.abort(secs(1)).unwrap();
         assert_eq!(p.state, CaptureState::Finished(CaptureEnd::Aborted));
         // A finished capture can be replaced.
         dev.arm(&req).unwrap();

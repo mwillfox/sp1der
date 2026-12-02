@@ -17,6 +17,20 @@
 //!    with [`Progress`], and never blocks longer.
 //! 3. Drain records with [`Device::take_records`] (bounded per call) and
 //!    write them under [`Device::capture_header`].
+//! 4. To stop early, call [`Device::abort`], which also takes a timeout.
+//!
+//! # Host-native only
+//!
+//! [`Device`] is synchronous: [`Device::wait`] may block the calling thread
+//! for up to its timeout while it reads the transport. That suits the CLI
+//! and the MCP server (which can run it on a blocking thread), but not a
+//! browser, where WebUSB transfers are promises and the page's thread must
+//! never block. `wait(Duration::ZERO)` is a non-blocking poll, but it still
+//! needs a transport it can read synchronously. The browser GUI will
+//! instead drive a sans-IO capture state machine: the page awaits WebUSB
+//! transfers and feeds the received bytes in, and the same domain types
+//! ([`Progress`], [`CaptureEnd`], [`Record`]) come out. That split is
+//! planned, not built; see `docs/architecture.md`, "Device interface".
 //!
 //! Every arm carries a trigger timeout, so a trigger that never fires ends
 //! the capture with [`CaptureEnd::TriggerTimeout`]. Lost data is an
@@ -97,6 +111,12 @@ pub struct DeviceInfo {
 pub const INFO_MAX_CHARS: usize = 96;
 
 impl DeviceInfo {
+    /// The name, cut to [`INFO_MAX_CHARS`] and made safe for one-line
+    /// output (it comes from the device).
+    pub fn display_name(&self) -> String {
+        text::bounded(&self.name, INFO_MAX_CHARS)
+    }
+
     /// The info as a few bounded `key: value` lines. Strings come from the
     /// device, so each is cut to [`INFO_MAX_CHARS`].
     pub fn lines(&self) -> Vec<String> {
@@ -135,7 +155,7 @@ impl DeviceInfo {
             }
         };
         vec![
-            format!("device: {}", text::bounded(&self.name, INFO_MAX_CHARS)),
+            format!("device: {}", self.display_name()),
             format!("transport: {}", self.transport),
             format!("firmware: {}", opt(&self.firmware)),
             format!("serial: {}", opt(&self.serial)),
@@ -193,6 +213,15 @@ pub enum Trigger {
     Immediate,
     /// Start on a chip select falling edge: any device's when `None`,
     /// otherwise only this device's.
+    ///
+    /// On the board, only SP1's own chip select reaches the SP1 connector
+    /// (`docs/exi-facts.md`, "Channels and visibility"; not verified yet),
+    /// so a live capture can see one CS line. `Some(cs)` names the device
+    /// number that a record's [`ChipSelect`] carries: it matters for
+    /// replayed or simulated captures, which may hold several devices, and
+    /// for a board whose firmware labels its CS line with a device number.
+    /// It is never a promise that the board can see other devices' chip
+    /// selects.
     CsFall(Option<ChipSelect>),
     /// Start on the first transaction whose first `within` DO bytes contain
     /// `bytes`.
@@ -232,8 +261,8 @@ impl Trigger {
             _ => {}
         }
         if let Some(n) = lower.strip_prefix("cs") {
-            return match n.parse::<u8>() {
-                Ok(n) if ChipSelect(n) != ChipSelect::NONE => {
+            return match parse_device_number(n) {
+                Some(n) if ChipSelect(n) != ChipSelect::NONE => {
                     Ok(Trigger::CsFall(Some(ChipSelect(n))))
                 }
                 _ => Err(format!("bad chip select in trigger {s:?}")),
@@ -241,8 +270,8 @@ impl Trigger {
         }
         if let Some(rest) = lower.strip_prefix("pattern:") {
             let (hex, within) = match rest.split_once('@') {
-                Some((hex, n)) => match n.parse::<usize>() {
-                    Ok(n) if n >= 1 => (hex, n),
+                Some((hex, n)) => match parse_decimal(n) {
+                    Some(n) if n >= 1 => (hex, n),
                     _ => return Err(format!("bad search window in trigger {s:?}")),
                 },
                 None => (rest, DEFAULT_PATTERN_WITHIN),
@@ -296,6 +325,22 @@ impl fmt::Display for Trigger {
             Trigger::IntEdge => f.write_str("int"),
         }
     }
+}
+
+/// Parse a plain decimal number: ASCII digits only, so `+2` or ` 2` are
+/// rejected (Rust's integer parsing accepts a leading `+`).
+fn parse_decimal<T: core::str::FromStr>(s: &str) -> Option<T> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse().ok()
+}
+
+/// Parse a device (chip select) number written as plain decimal digits,
+/// for example the `2` of `cs2`. Returns `None` for anything else,
+/// including `+2`. Does not reject [`ChipSelect::NONE`]; callers do.
+pub fn parse_device_number(s: &str) -> Option<u8> {
+    parse_decimal(s)
 }
 
 fn parse_hex(s: &str) -> Option<Vec<u8>> {
@@ -362,6 +407,31 @@ impl CaptureRequest {
     }
 }
 
+/// Maximum characters of [`CaptureRequest::operator_prompt`]. Longer
+/// prompts are rejected by [`validate_request`], not cut, so a human never
+/// sees half an instruction.
+pub const OPERATOR_PROMPT_MAX_CHARS: usize = 200;
+
+/// Check an operator prompt: at most [`OPERATOR_PROMPT_MAX_CHARS`]
+/// characters, not empty, and on one line (no control or invisible
+/// formatting characters).
+pub fn validate_operator_prompt(p: &str) -> Result<(), String> {
+    if p.trim().is_empty() {
+        return Err("operator prompt is empty".into());
+    }
+    if p.chars().count() > OPERATOR_PROMPT_MAX_CHARS {
+        return Err(format!(
+            "operator prompt is longer than {OPERATOR_PROMPT_MAX_CHARS} characters"
+        ));
+    }
+    if text::bounded(p, OPERATOR_PROMPT_MAX_CHARS) != p {
+        return Err(
+            "operator prompt must be one line, without control or invisible characters".into(),
+        );
+    }
+    Ok(())
+}
+
 /// What kind of physical step an [`OperatorAction`] asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OperatorActionKind {
@@ -410,7 +480,9 @@ impl OperatorAction {
     pub fn for_request(req: &CaptureRequest, simulated: bool) -> OperatorAction {
         let immediate = req.trigger == Trigger::Immediate;
         let instruction = match &req.operator_prompt {
-            Some(p) => p.clone(),
+            // validate_request rejects long or multi-line prompts; bound
+            // here too, for callers that skip validation.
+            Some(p) => text::bounded(p, OPERATOR_PROMPT_MAX_CHARS),
             None if immediate => "None: the capture starts as soon as it is armed.".into(),
             None => format!(
                 "Make the console produce the EXI traffic that fires trigger {} \
@@ -420,10 +492,7 @@ impl OperatorAction {
         };
         let mut notes = Vec::new();
         if !immediate {
-            notes.push(
-                "SP1der sees only EXI channel 0: a memory card adapter must be in slot A, not slot B."
-                    .into(),
-            );
+            notes.push(crate::exi::UNVERIFIED_SLOT_A_NOTE.into());
         }
         if simulated {
             notes.push("Simulated device: no human action is needed.".into());
@@ -607,6 +676,8 @@ pub enum DeviceError {
     NotArmed,
     /// The device is gone or stopped responding.
     Disconnected(String),
+    /// The device did not confirm the call within its timeout.
+    Timeout(String),
 }
 
 impl fmt::Display for DeviceError {
@@ -617,6 +688,7 @@ impl fmt::Display for DeviceError {
             DeviceError::Busy => f.write_str("a capture is already armed"),
             DeviceError::NotArmed => f.write_str("no capture is armed"),
             DeviceError::Disconnected(s) => write!(f, "device disconnected: {s}"),
+            DeviceError::Timeout(s) => write!(f, "timed out: {s}"),
         }
     }
 }
@@ -625,11 +697,19 @@ impl std::error::Error for DeviceError {}
 
 /// A capture backend: the simulator now, the USB board later.
 ///
-/// Calls never block past their timeout. Implementations must report
-/// overflow as [`Record::Overflow`] records in the stream and count them in
-/// [`Progress`].
+/// Calls never block past their timeout; calls without one
+/// ([`Device::info`], [`Device::take_records`], [`Device::capture_header`])
+/// never block at all, because they only read state the backend already
+/// holds. Implementations must report overflow as [`Record::Overflow`]
+/// records in the stream and count them in [`Progress`].
+///
+/// The trait is synchronous and meant for host-native backends (CLI, MCP
+/// server). It cannot be implemented over WebUSB in a browser; see the
+/// module docs, "Host-native only".
 pub trait Device {
-    /// Describe the device.
+    /// Describe the device. Infallible and non-blocking: a USB backend
+    /// fetches the info once when it opens the device and caches it, so a
+    /// device that fails to answer fails at open, not here.
     fn info(&self) -> DeviceInfo;
 
     /// Arm a capture. Fails with [`DeviceError::Busy`] if one is armed or
@@ -638,12 +718,22 @@ pub trait Device {
     fn arm(&mut self, req: &CaptureRequest) -> Result<Armed, DeviceError>;
 
     /// Wait up to `timeout` for the capture to finish, then report where it
-    /// is. Returns early when it finishes. Once finished, returns the same
-    /// final state immediately.
+    /// is. Returns early when it finishes, and may return early at any time
+    /// (callers loop until finished). Once finished, returns the same final
+    /// state immediately. `wait(Duration::ZERO)` is a non-blocking poll.
+    ///
+    /// This is where a backend pumps its transport: it reads incoming
+    /// records into the buffer that [`Device::take_records`] drains. A
+    /// transport failure surfaces here: as a `DeviceError`, or as a capture
+    /// that finishes with [`CaptureEnd::Truncated`].
     fn wait(&mut self, timeout: Duration) -> Result<Progress, DeviceError>;
 
     /// Take up to `max` captured records, oldest first. Records are kept
     /// until taken, also after the capture finishes.
+    ///
+    /// This only drains records that [`Device::wait`] already received; it
+    /// never reads the transport, so it cannot fail or block. Call `wait`
+    /// to receive more and to learn about stream errors.
     fn take_records(&mut self, max: usize) -> Vec<Record>;
 
     /// The header for the capture file, once the capture has triggered.
@@ -651,9 +741,16 @@ pub trait Device {
     /// it.
     fn capture_header(&self) -> Option<Header>;
 
-    /// Stop the capture. A running capture finishes with
-    /// [`CaptureEnd::Aborted`]; records captured so far stay available.
-    fn abort(&mut self) -> Result<Progress, DeviceError>;
+    /// Stop the capture, waiting at most `timeout` for the device to
+    /// confirm. A running capture finishes with [`CaptureEnd::Aborted`];
+    /// records captured so far stay available. A finished capture is left
+    /// as it is.
+    ///
+    /// Returns [`DeviceError::Timeout`] if the device did not confirm in
+    /// time. The capture may then still be running on the device, so the
+    /// caller should report it (and may retry a bounded number of times)
+    /// rather than assume it stopped.
+    fn abort(&mut self, timeout: Duration) -> Result<Progress, DeviceError>;
 }
 
 /// Validate the parts of a request every device checks.
@@ -680,6 +777,9 @@ pub fn validate_request(req: &CaptureRequest) -> Result<(), DeviceError> {
             "trigger pattern must be non-empty and fit its search window".into(),
         ));
     }
+    if let Some(p) = &req.operator_prompt {
+        validate_operator_prompt(p).map_err(DeviceError::InvalidRequest)?;
+    }
     Ok(())
 }
 
@@ -702,6 +802,9 @@ mod tests {
         for bad in [
             "cs255",
             "csx",
+            "cs+2",
+            "cs 2",
+            "pattern:a0@+4",
             "pattern:",
             "pattern:a",
             "pattern:a0a0@1",
@@ -722,6 +825,29 @@ mod tests {
         assert!(!Trigger::parse("pattern:a000@3").unwrap().matches(&r));
         let none = Record::tx(0, 0, ChipSelect::NONE, &[1], &[]);
         assert!(!Trigger::CsFall(None).matches(&none));
+    }
+
+    #[test]
+    fn operator_prompts_are_validated() {
+        let mut req = CaptureRequest::new(Trigger::CsFall(None), Duration::from_secs(30));
+        req.operator_prompt = Some("Power on the console".into());
+        assert_eq!(validate_request(&req), Ok(()));
+        for bad in [
+            String::new(),
+            "x".repeat(OPERATOR_PROMPT_MAX_CHARS + 1),
+            "line one\nline two".into(),
+            "hidden\u{202e}text".into(),
+        ] {
+            req.operator_prompt = Some(bad.clone());
+            assert!(
+                matches!(validate_request(&req), Err(DeviceError::InvalidRequest(_))),
+                "{bad:?}"
+            );
+        }
+        // Unvalidated prompts are still bounded in the action.
+        req.operator_prompt = Some("x".repeat(1_000));
+        let a = OperatorAction::for_request(&req, false);
+        assert!(a.instruction.chars().count() < OPERATOR_PROMPT_MAX_CHARS + 20);
     }
 
     #[test]
