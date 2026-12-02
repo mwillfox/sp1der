@@ -66,6 +66,8 @@ The core idea is **capturing in step with the EXI clock** instead of oversamplin
 
 ## Host software: one Rust workspace
 
+The host and WASM crates share the root Cargo workspace. The firmware is a separate workspace in the same repository ([decision 13](decisions.md)).
+
 | Crate | What it is |
 | --- | --- |
 | `sp1der-proto` | Wire format shared by firmware and host: USB packets, capture records, command set. `no_std`. |
@@ -98,7 +100,7 @@ Example decoded output (an illustrative format, not real data):
 
 ### Other host pieces
 
-- **Capture file (`.sp1cap`).** A versioned header (pin map, speeds, firmware version), then binary transaction records. It can be exported to VCD/sigrok for PulseView. Committed sample captures let everything be tested without hardware.
+- **Capture file (`.sp1cap`).** A versioned header (pin map, speeds, firmware version), then binary transaction records. Specified in [sp1cap-format.md](sp1cap-format.md). It can be exported to VCD/sigrok for PulseView. Committed sample captures let everything be tested without hardware.
 - **Decoders.**
   - **Structure:** a generic EXI layer, plus one decoder per device in `sp1der-core`.
   - **BBA:** a decoder for the original Broadband Adapter's register traffic lives here as well. DUT projects that work with BBA-style devices then don't need Rust tooling of their own.
@@ -151,7 +153,7 @@ M0 and M1 need no console. M2 can run alongside them.
   - **Debug probe:** there's no drop-in Rust debugprobe firmware. Build CMSIS-DAP and SWD on [probe-rs/dap-rs](https://github.com/probe-rs/dap-rs) together with embassy-usb's CMSIS-DAP v2 class.
   - **Stability:** the APIs are pre-1.0.
   - **Fallback:** M1 is the checkpoint, and C is the fallback.
-- **Mixed-target workspace.** `sp1der-fw` targets `thumbv8m.main-none-eabihf`, while the host crates target native and WASM. A bare `cargo build` or `cargo clippy` at the workspace root will mix targets. M0 must settle this, using `default-members`, per-crate target configuration, or a separate firmware workspace.
+- **Mixed-target workspace.** Settled in M0 ([decision 13](decisions.md)): `sp1der-fw` gets its own Cargo workspace, excluded from the root one, so root `cargo` commands only build host and WASM crates.
 - **SP1 pinout and mechanics.** Published pin tables disagree on numbering. Copy the geometry from the open SP1 board files listed in [exi-facts.md](exi-facts.md#edge-connector-geometry), continuity-check it, and fit-test a blank board before the full order.
 - **Probe loading and back-powering.** Short stubs, the Ioff buffer, series resistors, and the DUT power jumper protect against this. Check that Swiss still boots and reads SD with the board fitted.
 - **Burst rate versus USB.** Long DMA bursts can exceed about 1 MB/s. Fallbacks: on-device compaction, narrower triggers, or a module with PSRAM.
