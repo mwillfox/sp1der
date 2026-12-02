@@ -23,7 +23,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
-          # Keep in sync with the type list in AGENTS.md and CONTRIBUTING.md.
+          # Keep the types and scopes in sync with AGENTS.md and CONTRIBUTING.md.
           # The scope is optional, and `!` marks a breaking change.
           types: |
             feat
@@ -35,4 +35,15 @@ jobs:
             refactor
             perf
             build
+          scopes: |
+            firmware
+            proto
+            core
+            cli
+            mcp
+            web
+            hardware
+            enclosure
+            docs
+            ci
           requireScope: false
