@@ -16,6 +16,7 @@
 //! produces a [`CaptureError`] carrying the byte offset of the problem, and
 //! records read before the problem are still returned.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io::{self, Read, Write};
 
@@ -63,6 +64,11 @@ pub mod field {
 /// The capture file header.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Header {
+    /// Minor format version of the file this header was read from (0 for a
+    /// new header). The writer writes `max(format_minor, FORMAT_MINOR)`, so
+    /// a newer file read and written back keeps its minor version: its
+    /// unknown fields and records are preserved, so the label stays true.
+    pub format_minor: u16,
     /// Capture start as Unix time in nanoseconds, if known.
     pub start_time_unix_ns: Option<i64>,
     /// Nominal EXI clock in hertz the capture was set up for, if known.
@@ -71,11 +77,16 @@ pub struct Header {
     pub source: Option<String>,
     /// Analyzer firmware version, if the capture came from hardware.
     pub firmware: Option<String>,
-    /// Which analyzer GPIO sampled which signal.
-    pub pin_map: Vec<PinAssignment>,
-    /// Fields with tags this version does not understand, kept in order so
-    /// files round-trip unchanged.
+    /// Which analyzer GPIO sampled which signal. `Some(vec![])` is a
+    /// present but empty pin map, kept distinct from an absent one.
+    pub pin_map: Option<Vec<PinAssignment>>,
+    /// Fields with tags this version does not understand, in file order.
     pub unknown_fields: Vec<(u16, Vec<u8>)>,
+    /// Tags in the order they appeared in the file, so a header that is read
+    /// and written back keeps its field order. The writer emits present
+    /// fields in this order first, then any others: known fields by tag,
+    /// then unknown fields in `unknown_fields` order. Empty for new headers.
+    pub field_order: Vec<u16>,
 }
 
 /// Errors from reading or writing a capture.
@@ -189,7 +200,7 @@ fn corrupt(offset: u64, reason: impl Into<String>) -> CaptureError {
 
 fn parse_header(buf: &[u8], base: u64) -> Result<Header, CaptureError> {
     let mut h = Header::default();
-    let mut seen: Vec<u16> = Vec::new();
+    let mut seen = BTreeSet::new();
     let mut pos = 0usize;
     while pos < buf.len() {
         let at = base + pos as u64;
@@ -211,10 +222,10 @@ fn parse_header(buf: &[u8], base: u64) -> Result<Header, CaptureError> {
                 ),
             ));
         };
-        if seen.contains(&tag) {
+        if !seen.insert(tag) {
             return Err(corrupt(at, format!("duplicate header field {tag}")));
         }
-        seen.push(tag);
+        h.field_order.push(tag);
         let fixed = |n: usize| {
             if len == n {
                 Ok(())
@@ -251,11 +262,13 @@ fn parse_header(buf: &[u8], base: u64) -> Result<Header, CaptureError> {
                         format!("pin map length {len} is not a multiple of 2"),
                     ));
                 }
+                let mut pins = Vec::with_capacity(len / PinAssignment::LEN);
                 for chunk in value.as_chunks::<{ PinAssignment::LEN }>().0 {
-                    h.pin_map.push(
+                    pins.push(
                         PinAssignment::decode(chunk).map_err(|e| corrupt(at, e.to_string()))?,
                     );
                 }
+                h.pin_map = Some(pins);
             }
             _ => h.unknown_fields.push((tag, value.to_vec())),
         }
@@ -265,8 +278,55 @@ fn parse_header(buf: &[u8], base: u64) -> Result<Header, CaptureError> {
 }
 
 fn encode_header(h: &Header) -> Result<Vec<u8>, CaptureError> {
+    // Present fields: known ones by tag, then unknown ones in their order.
+    let mut fields: Vec<(u16, Vec<u8>)> = Vec::new();
+    if let Some(t) = h.start_time_unix_ns {
+        fields.push((field::START_TIME, t.to_le_bytes().to_vec()));
+    }
+    if let Some(hz) = h.nominal_clock_hz {
+        fields.push((field::NOMINAL_CLOCK, hz.to_le_bytes().to_vec()));
+    }
+    if let Some(s) = &h.source {
+        fields.push((field::SOURCE, s.as_bytes().to_vec()));
+    }
+    if let Some(s) = &h.firmware {
+        fields.push((field::FIRMWARE, s.as_bytes().to_vec()));
+    }
+    if let Some(pins) = &h.pin_map {
+        fields.push((
+            field::PIN_MAP,
+            pins.iter().flat_map(|p| p.encode()).collect(),
+        ));
+    }
+    let mut seen = BTreeSet::new();
+    for (tag, value) in &h.unknown_fields {
+        if (field::START_TIME..=field::PIN_MAP).contains(tag) || !seen.insert(*tag) {
+            return Err(CaptureError::InvalidInput(format!(
+                "unknown header field {tag} duplicates another field"
+            )));
+        }
+        fields.push((*tag, value.clone()));
+    }
+
+    // Emit in the recorded order first, then whatever is left.
+    let by_tag: BTreeMap<u16, &(u16, Vec<u8>)> = fields.iter().map(|f| (f.0, f)).collect();
+    let mut emitted = BTreeSet::new();
+    let mut ordered: Vec<&(u16, Vec<u8>)> = Vec::with_capacity(fields.len());
+    for tag in &h.field_order {
+        if let Some(f) = by_tag.get(tag)
+            && emitted.insert(*tag)
+        {
+            ordered.push(f);
+        }
+    }
+    for f in &fields {
+        if emitted.insert(f.0) {
+            ordered.push(f);
+        }
+    }
+
     let mut out = Vec::new();
-    let mut put = |tag: u16, value: &[u8]| -> Result<(), CaptureError> {
+    for (tag, value) in ordered {
         let len = u16::try_from(value.len()).map_err(|_| {
             CaptureError::InvalidInput(format!(
                 "header field {tag} is {} bytes, limit is 65535",
@@ -276,33 +336,6 @@ fn encode_header(h: &Header) -> Result<Vec<u8>, CaptureError> {
         out.extend_from_slice(&tag.to_le_bytes());
         out.extend_from_slice(&len.to_le_bytes());
         out.extend_from_slice(value);
-        Ok(())
-    };
-    if let Some(t) = h.start_time_unix_ns {
-        put(field::START_TIME, &t.to_le_bytes())?;
-    }
-    if let Some(hz) = h.nominal_clock_hz {
-        put(field::NOMINAL_CLOCK, &hz.to_le_bytes())?;
-    }
-    if let Some(s) = &h.source {
-        put(field::SOURCE, s.as_bytes())?;
-    }
-    if let Some(s) = &h.firmware {
-        put(field::FIRMWARE, s.as_bytes())?;
-    }
-    if !h.pin_map.is_empty() {
-        let bytes: Vec<u8> = h.pin_map.iter().flat_map(|p| p.encode()).collect();
-        put(field::PIN_MAP, &bytes)?;
-    }
-    let mut seen: Vec<u16> = Vec::new();
-    for (tag, value) in &h.unknown_fields {
-        if (field::START_TIME..=field::PIN_MAP).contains(tag) || seen.contains(tag) {
-            return Err(CaptureError::InvalidInput(format!(
-                "unknown header field {tag} duplicates another field"
-            )));
-        }
-        seen.push(*tag);
-        put(*tag, value)?;
     }
     if out.len() > MAX_HEADER_LEN as usize {
         return Err(CaptureError::InvalidInput(format!(
@@ -361,7 +394,8 @@ impl<R: Read> CaptureReader<R> {
                 what: "header",
             });
         }
-        let header = parse_header(&hbuf, PREAMBLE_LEN)?;
+        let mut header = parse_header(&hbuf, PREAMBLE_LEN)?;
+        header.format_minor = minor;
         Ok(CaptureReader {
             inner,
             header,
@@ -461,6 +495,10 @@ impl<R: Read> Iterator for CaptureReader<R> {
 }
 
 /// Streaming `.sp1cap` writer.
+///
+/// A capture read with [`CaptureReader`] and written back with the same
+/// header and records is byte-identical to the original: field order,
+/// unknown fields and records, empty fields and the minor version are kept.
 pub struct CaptureWriter<W> {
     inner: W,
 }
@@ -471,7 +509,11 @@ impl<W: Write> CaptureWriter<W> {
         let hbytes = encode_header(header)?;
         inner.write_all(&MAGIC)?;
         inner.write_all(&FORMAT_MAJOR.to_le_bytes())?;
-        inner.write_all(&FORMAT_MINOR.to_le_bytes())?;
+        // FORMAT_MINOR is 0 today, so clippy sees a no-op; it won't be once
+        // the format gains a minor version.
+        #[allow(clippy::unnecessary_min_or_max)]
+        let minor = header.format_minor.max(FORMAT_MINOR);
+        inner.write_all(&minor.to_le_bytes())?;
         inner.write_all(&(hbytes.len() as u32).to_le_bytes())?;
         inner.write_all(&hbytes)?;
         Ok(CaptureWriter { inner })
@@ -591,7 +633,7 @@ mod tests {
                 nominal_clock_hz: Some(16_000_000),
                 source: Some("unit test".into()),
                 firmware: Some("0.0.0-test".into()),
-                pin_map: vec![
+                pin_map: Some(vec![
                     PinAssignment {
                         signal: Signal::CLK,
                         gpio: 2,
@@ -600,8 +642,12 @@ mod tests {
                         signal: Signal(0x42),
                         gpio: 9,
                     },
-                ],
+                ]),
                 unknown_fields: vec![(0x7001, vec![1, 2, 3])],
+                // The order the writer uses for a new header, so the value
+                // read back compares equal.
+                field_order: vec![1, 2, 3, 4, 5, 0x7001],
+                format_minor: 0,
             },
             records: vec![
                 Record::tx(100, 27_000_000, ChipSelect(2), &[0, 0], &[0x04, 0x02]),
@@ -635,6 +681,81 @@ mod tests {
         assert_eq!(back, cap);
         // Byte-identical when written again.
         assert_eq!(back.to_bytes().unwrap(), bytes);
+    }
+
+    /// Hand-build a file the way another (newer) writer might: minor
+    /// version 3, an unknown field first, known fields out of tag order, an
+    /// empty pin map and an unknown record kind.
+    fn foreign_file() -> Vec<u8> {
+        let mut header = Vec::new();
+        let mut field = |tag: u16, value: &[u8]| {
+            header.extend_from_slice(&tag.to_le_bytes());
+            header.extend_from_slice(&(value.len() as u16).to_le_bytes());
+            header.extend_from_slice(value);
+        };
+        field(0x7001, &[1, 2, 3]);
+        field(field::SOURCE, b"other tool");
+        field(field::PIN_MAP, &[]);
+        field(field::NOMINAL_CLOCK, &8_000_000u32.to_le_bytes());
+        field(field::FIRMWARE, b"");
+        let mut b = MAGIC.to_vec();
+        b.extend_from_slice(&1u16.to_le_bytes());
+        b.extend_from_slice(&3u16.to_le_bytes());
+        b.extend_from_slice(&(header.len() as u32).to_le_bytes());
+        b.extend_from_slice(&header);
+        b.extend_from_slice(
+            &RecordPrefix {
+                kind: RecordKind(0x42),
+                body_len: 2,
+            }
+            .encode(),
+        );
+        b.extend_from_slice(&[7, 7]);
+        let mut cap = Capture::default();
+        cap.records
+            .push(Record::tx(5, 0, ChipSelect(2), &[1], &[2]));
+        let tx_bytes = cap.to_bytes().unwrap();
+        b.extend_from_slice(&tx_bytes[16..]);
+        b
+    }
+
+    #[test]
+    fn foreign_file_round_trips_byte_exact() {
+        let bytes = foreign_file();
+        let cap = Capture::from_bytes(&bytes).unwrap();
+        assert_eq!(cap.header.format_minor, 3);
+        assert_eq!(cap.header.pin_map, Some(vec![]));
+        assert_eq!(cap.header.firmware.as_deref(), Some(""));
+        assert_eq!(cap.header.field_order, vec![0x7001, 3, 5, 2, 4]);
+        assert_eq!(cap.records.len(), 2);
+        assert_eq!(cap.to_bytes().unwrap(), bytes);
+    }
+
+    #[test]
+    fn writer_never_downgrades_or_invents_minor() {
+        // An older minor in the header is written as the current one.
+        let cap = Capture::default();
+        let bytes = cap.to_bytes().unwrap();
+        assert_eq!(u16::from_le_bytes([bytes[10], bytes[11]]), FORMAT_MINOR);
+    }
+
+    #[test]
+    fn field_order_lists_missing_tags_and_new_fields_follow() {
+        let h = Header {
+            source: Some("s".into()),
+            nominal_clock_hz: Some(1),
+            // Tag 1 is listed but absent; tag 3 listed first.
+            field_order: vec![1, 3],
+            ..Header::default()
+        };
+        let bytes = Capture {
+            header: h,
+            records: vec![],
+        }
+        .to_bytes()
+        .unwrap();
+        let back = Capture::from_bytes(&bytes).unwrap();
+        assert_eq!(back.header.field_order, vec![3, 2]);
     }
 
     #[test]

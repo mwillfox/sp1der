@@ -162,11 +162,15 @@ pub fn generate(seed: u64) -> Capture {
             nominal_clock_hz: Some(nominal),
             source: Some(format!("synthetic seed={seed}")),
             firmware: None,
-            pin_map: SYNTH_PIN_MAP
-                .iter()
-                .map(|&(signal, gpio)| PinAssignment { signal, gpio })
-                .collect(),
+            pin_map: Some(
+                SYNTH_PIN_MAP
+                    .iter()
+                    .map(|&(signal, gpio)| PinAssignment { signal, gpio })
+                    .collect(),
+            ),
             unknown_fields: Vec::new(),
+            field_order: Vec::new(),
+            format_minor: 0,
         },
         records: b.records,
     }
@@ -191,8 +195,10 @@ mod tests {
     #[test]
     fn round_trips_and_timestamps_increase() {
         let cap = generate(FIXTURE_SEED);
-        let back = Capture::from_bytes(&cap.to_bytes().unwrap()).unwrap();
-        assert_eq!(back, cap);
+        let bytes = cap.to_bytes().unwrap();
+        let back = Capture::from_bytes(&bytes).unwrap();
+        assert_eq!(back.records, cap.records);
+        assert_eq!(back.to_bytes().unwrap(), bytes);
         let ts: Vec<u64> = cap
             .records
             .iter()

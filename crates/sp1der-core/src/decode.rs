@@ -169,9 +169,8 @@ pub fn header_line(version: (u16, u16), h: &Header) -> String {
         Some(t) => s.push_str(&format!("  start={}", text::utc(t))),
         None => s.push_str("  start=-"),
     }
-    if !h.pin_map.is_empty() {
-        let pins: Vec<String> = h
-            .pin_map
+    if let Some(pin_map) = h.pin_map.as_ref().filter(|p| !p.is_empty()) {
+        let pins: Vec<String> = pin_map
             .iter()
             .map(|p| match p.signal.name() {
                 Some(name) => format!("{name}:{}", p.gpio),
@@ -553,7 +552,7 @@ mod tests {
             nominal_clock_hz: Some(16_000_000),
             source: Some("bench\nrun".into()),
             firmware: None,
-            pin_map: vec![
+            pin_map: Some(vec![
                 sp1der_proto::PinAssignment {
                     signal: sp1der_proto::Signal::CLK,
                     gpio: 2,
@@ -562,8 +561,8 @@ mod tests {
                     signal: sp1der_proto::Signal(40),
                     gpio: 9,
                 },
-            ],
-            unknown_fields: vec![],
+            ]),
+            ..Header::default()
         };
         assert_eq!(
             header_line((1, 0), &h),

@@ -17,6 +17,10 @@ use sp1der_core::synth;
 /// `synthetic-basic.sp1cap`: enough to cut the last record in half.
 const TRUNCATE_BYTES: usize = 7;
 
+/// Record count of `synthetic-basic.sp1cap`, as documented in
+/// `docs/sp1cap-format.md`.
+const SYNTHETIC_BASIC_RECORDS: usize = 60;
+
 fn fixtures_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures")
 }
@@ -55,7 +59,10 @@ fn synthetic_basic_is_up_to_date() {
     check("synthetic-basic.sp1cap", &bytes);
     // And it parses back to the generator's output.
     let cap = Capture::from_bytes(&bytes).unwrap();
-    assert_eq!(cap, synth::generate(synth::FIXTURE_SEED));
+    let generated = synth::generate(synth::FIXTURE_SEED);
+    assert_eq!(cap.records, generated.records);
+    assert_eq!(cap.records.len(), SYNTHETIC_BASIC_RECORDS);
+    assert_eq!(cap.to_bytes().unwrap(), bytes);
 }
 
 #[test]
