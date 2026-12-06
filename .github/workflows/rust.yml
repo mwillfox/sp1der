@@ -130,7 +130,7 @@ jobs:
             echo "present=true" >> "$GITHUB_OUTPUT"
           else
             echo "present=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::crates/sp1der-fw does not exist yet; skipping the firmware build."
+            echo "::notice::crates/sp1der-fw does not exist on this branch; skipping the firmware build."
           fi
       - if: steps.detect.outputs.present == 'true'
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-11-15
