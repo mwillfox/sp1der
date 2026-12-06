@@ -9,7 +9,9 @@
 //!
 //! The same seed always gives byte-identical output, on every platform.
 
-use crate::exi::{UNVERIFIED_DMA_BLOCK_BYTES, UNVERIFIED_NOMINAL_SPEEDS_HZ};
+use crate::exi::{
+    UNVERIFIED_DMA_BLOCK_BYTES, UNVERIFIED_IMMEDIATE_MAX_BYTES, UNVERIFIED_NOMINAL_SPEEDS_HZ,
+};
 use crate::model::{
     ChipSelect, OverflowRecord, PinAssignment, Record, Signal, Transaction, tx_flags,
 };
@@ -32,6 +34,7 @@ pub const SYNTH_PIN_MAP: [(Signal, u8); 5] = [
 ];
 
 /// xorshift64* generator: tiny, deterministic, no dependencies.
+#[derive(Debug, Clone)]
 struct Rng(u64);
 
 impl Rng {
@@ -162,12 +165,7 @@ pub fn generate(seed: u64) -> Capture {
             nominal_clock_hz: Some(nominal),
             source: Some(format!("synthetic seed={seed}")),
             firmware: None,
-            pin_map: Some(
-                SYNTH_PIN_MAP
-                    .iter()
-                    .map(|&(signal, gpio)| PinAssignment { signal, gpio })
-                    .collect(),
-            ),
+            pin_map: Some(synth_pin_map()),
             unknown_fields: Vec::new(),
             field_order: Vec::new(),
             format_minor: 0,
@@ -176,9 +174,168 @@ pub fn generate(seed: u64) -> Capture {
     }
 }
 
+fn synth_pin_map() -> Vec<PinAssignment> {
+    SYNTH_PIN_MAP
+        .iter()
+        .map(|&(signal, gpio)| PinAssignment { signal, gpio })
+        .collect()
+}
+
+/// Settings for [`Traffic`], a configurable synthetic traffic stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrafficConfig {
+    /// Random seed. The same config always gives the same records.
+    pub seed: u64,
+    /// Clock every transaction runs at, in hertz (0 means unknown).
+    pub clock_hz: u32,
+    /// Chip selects to spread traffic across. [`ChipSelect::NONE`] adds
+    /// bursts with no visible chip select. Empty means `[ChipSelect(0)]`.
+    pub devices: Vec<ChipSelect>,
+    /// Number of transactions to generate.
+    pub transactions: u64,
+    /// Idle time between transactions, in nanoseconds, drawn uniformly from
+    /// `gap_ns.0..gap_ns.1` (a fixed gap when both are equal).
+    pub gap_ns: (u64, u64),
+}
+
+impl Default for TrafficConfig {
+    fn default() -> Self {
+        TrafficConfig {
+            seed: FIXTURE_SEED,
+            clock_hz: UNVERIFIED_NOMINAL_SPEEDS_HZ[4],
+            devices: vec![ChipSelect(0), ChipSelect(2)],
+            transactions: 1_000,
+            gap_ns: (2_000, 20_000),
+        }
+    }
+}
+
+/// A deterministic stream of synthetic transactions, generated lazily.
+///
+/// Each transaction goes to a random device from
+/// [`TrafficConfig::devices`] and is one of: a 4-byte command with a 4-byte
+/// reply, a 4-byte write with nothing on DI, an exact repeat of that
+/// device's previous transaction (so runs collapse in `sp1der decode`), or
+/// a short command followed by a block read. Like [`generate`], the bytes
+/// do not model any real device.
+#[derive(Debug, Clone)]
+pub struct Traffic {
+    rng: Rng,
+    cfg: TrafficConfig,
+    now_ns: u64,
+    produced: u64,
+    last: Vec<(ChipSelect, Vec<u8>, Vec<u8>)>,
+}
+
+impl Traffic {
+    /// Start a stream. A reversed gap range is swapped.
+    pub fn new(mut cfg: TrafficConfig) -> Self {
+        if cfg.devices.is_empty() {
+            cfg.devices.push(ChipSelect(0));
+        }
+        if cfg.gap_ns.0 > cfg.gap_ns.1 {
+            cfg.gap_ns = (cfg.gap_ns.1, cfg.gap_ns.0);
+        }
+        Traffic {
+            rng: Rng::new(cfg.seed),
+            cfg,
+            now_ns: 0,
+            produced: 0,
+            last: Vec::new(),
+        }
+    }
+
+    /// The configuration in use.
+    pub fn config(&self) -> &TrafficConfig {
+        &self.cfg
+    }
+
+    /// The header for a capture of this stream: synthetic start time and
+    /// pin map, the configured clock, and a `synthetic traffic seed=N`
+    /// source.
+    pub fn header(&self) -> Header {
+        Header {
+            start_time_unix_ns: Some(SYNTH_START_UNIX_NS),
+            nominal_clock_hz: Some(self.cfg.clock_hz),
+            source: Some(format!("synthetic traffic seed={}", self.cfg.seed)),
+            pin_map: Some(synth_pin_map()),
+            ..Header::default()
+        }
+    }
+}
+
+impl Iterator for Traffic {
+    type Item = Record;
+
+    fn next(&mut self) -> Option<Record> {
+        if self.produced >= self.cfg.transactions {
+            return None;
+        }
+        self.produced += 1;
+        let devices = &self.cfg.devices;
+        let cs = devices[self.rng.range(0, devices.len() as u64) as usize];
+        let previous = self.last.iter().position(|(c, _, _)| *c == cs);
+        let (out, inp) = match (self.rng.range(0, 8), previous) {
+            (0..=3, Some(i)) => (self.last[i].1.clone(), self.last[i].2.clone()),
+            (0..=1 | 4..=5, _) => {
+                let out = self.rng.bytes(UNVERIFIED_IMMEDIATE_MAX_BYTES);
+                (out, self.rng.bytes(UNVERIFIED_IMMEDIATE_MAX_BYTES))
+            }
+            (2..=3 | 6, _) => (self.rng.bytes(UNVERIFIED_IMMEDIATE_MAX_BYTES), Vec::new()),
+            _ => {
+                let out = vec![0xA0, 0x00, self.rng.range(0, 256) as u8, 0x00];
+                (out, self.rng.bytes(UNVERIFIED_DMA_BLOCK_BYTES))
+            }
+        };
+        let bytes = out.len().max(inp.len()) as u64;
+        match previous {
+            Some(i) => self.last[i] = (cs, out.clone(), inp.clone()),
+            None => self.last.push((cs, out.clone(), inp.clone())),
+        }
+        let record = Record::Transaction(Transaction {
+            timestamp_ns: self.now_ns,
+            clock_hz: self.cfg.clock_hz,
+            cs,
+            flags: 0,
+            out,
+            inp,
+        });
+        let duration_ns = if self.cfg.clock_hz == 0 {
+            bytes * 1_000
+        } else {
+            bytes * 8 * 1_000_000_000 / u64::from(self.cfg.clock_hz)
+        };
+        let (lo, hi) = self.cfg.gap_ns;
+        let gap = if hi > lo { self.rng.range(lo, hi) } else { lo };
+        self.now_ns = self.now_ns.saturating_add(duration_ns).saturating_add(gap);
+        Some(record)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn traffic_is_deterministic_and_bounded() {
+        let cfg = TrafficConfig {
+            transactions: 200,
+            ..TrafficConfig::default()
+        };
+        let a: Vec<Record> = Traffic::new(cfg.clone()).collect();
+        let b: Vec<Record> = Traffic::new(cfg.clone()).collect();
+        assert_eq!(a.len(), 200);
+        assert_eq!(a, b);
+        let c: Vec<Record> = Traffic::new(TrafficConfig { seed: 2, ..cfg }).collect();
+        assert_ne!(a, c);
+        let ts: Vec<u64> = a.iter().filter_map(Record::timestamp_ns).collect();
+        assert!(ts.windows(2).all(|w| w[0] < w[1]));
+        // Repeats exist, so decode has runs to collapse.
+        assert!(a.windows(2).any(|w| match (&w[0], &w[1]) {
+            (Record::Transaction(x), Record::Transaction(y)) => x.same_traffic(y),
+            _ => false,
+        }));
+    }
 
     #[test]
     fn deterministic() {
