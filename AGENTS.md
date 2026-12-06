@@ -17,7 +17,7 @@ DUT projects live in their own repositories. SP1der must work for any DUT a user
 
 ## Current status
 
-Milestone **M0** (tooling skeleton) is in progress: the Cargo workspace, the `.sp1cap` capture format, the generic EXI decoder, and `sp1der decode`, all tested against committed synthetic captures. There is no firmware, USB, MCP server or GUI yet.
+Milestone **M0** (tooling skeleton) is in progress: the Cargo workspace, the `.sp1cap` capture format, the generic EXI decoder, `sp1der decode`, and the device interface with a simulated device behind `sp1der info` and `sp1der capture`, all tested against committed synthetic captures. There is no firmware, USB, MCP server or GUI yet.
 
 ## Repository layout
 
@@ -27,8 +27,8 @@ All SP1der code lives in this repository. The host and WASM crates form the root
 | --- | --- | --- |
 | `crates/sp1der-proto` | Wire format shared by firmware and host: USB packets, capture records, command set | `no_std`. The **only** place a byte that crosses USB is defined. |
 | `crates/sp1der-fw` | Analyzer firmware (embassy-rp: PIO capture, DMA, USB, debug probe, current monitor). Not created yet. | Own Cargo workspace, target `thumbv8m.main-none-eabihf`. Build from inside its directory. |
-| `crates/sp1der-core` | `.sp1cap` format, generic EXI decoder, device decoders (SD-in-SPI, boot ROM, RTC/SRAM, BBA) | No OS dependencies, so it also builds for `wasm32-unknown-unknown` |
-| `crates/sp1der` | One binary: the CLI (`sp1der decode` today), plus `sp1der mcp` later (an MCP server over stdio, using `rmcp`) | USB access through `nusb` (later) |
+| `crates/sp1der-core` | `.sp1cap` format, generic EXI decoder, device decoders (SD-in-SPI, boot ROM, RTC/SRAM, BBA), the `Device` interface and the simulated device (`device`, `device::sim`) | No OS dependencies, so it also builds for `wasm32-unknown-unknown` |
+| `crates/sp1der` | One binary: the CLI (`sp1der decode`, `info`, `capture` today), plus `sp1der mcp` later (an MCP server over stdio, using `rmcp`) | USB access through `nusb` (later) |
 | `crates/sp1der-web` | Browser GUI (WebUSB live view plus an offline `.sp1cap` viewer). Not created yet. | `sp1der-core` compiled to WASM, served as a static site |
 | `fixtures/` | Committed sample captures and expected decoder output | Generated; see [docs/sp1cap-format.md](docs/sp1cap-format.md#sample-captures) |
 | `hardware/` | KiCad project for the SP1der board | CERN-OHL-S-2.0 (license file added with the first hardware files) |
@@ -50,7 +50,10 @@ cargo build -p sp1der-proto --target thumbv8m.main-none-eabihf   # sp1der-proto 
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
 
 cargo run -p sp1der -- decode fixtures/synthetic-basic.sp1cap --limit 20
+cargo run -p sp1der -- capture --sim --max-tx 100 -o /tmp/sim.sp1cap   # no hardware needed
 ```
+
+Without hardware, use the simulated device: `--sim` (synthetic traffic) or `--sim-replay FILE` (replay a capture). Fault injection flags (`--sim-no-trigger`, `--sim-overflow-at N`, `--sim-truncate-at N`) exercise the timeout, overflow and broken-stream paths. See `sp1der capture --help`.
 
 After an intentional change to the synthetic generator, the format or the decoder output, regenerate the fixtures and review the diff:
 

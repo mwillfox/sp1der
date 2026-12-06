@@ -1,6 +1,6 @@
 [package]
 name = "sp1der"
-description = "SP1der command-line tool: decode EXI bus captures"
+description = "SP1der command-line tool: capture and decode EXI bus traffic"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
