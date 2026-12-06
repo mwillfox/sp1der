@@ -3,13 +3,13 @@
 Version **1.0**. A `.sp1cap` file holds one capture: a short preamble, a header of tagged fields, then binary records until the end of the file.
 
 - Reader and writer: `crates/sp1der-core/src/sp1cap.rs`.
-- Record encodings (shared with the future USB stream): `crates/sp1der-proto/src/lib.rs`. Per [AGENTS.md](../AGENTS.md) hard rule 2, record bytes are defined only there.
-- Header field encodings live in `sp1der-core` for now, because only files use them. Pin map entries are already in `sp1der-proto`. When the USB protocol lands (issue #6) and the device reports its pin map and firmware version over USB, those encodings move to `sp1der-proto` too, so hard rule 2 keeps holding.
+- Record encodings, shared with the [USB stream](usb-protocol.md): `crates/sp1der-proto/src/record.rs`. Per [AGENTS.md](../AGENTS.md) hard rule 2, record bytes are defined only there.
+- The firmware and pin map field values use the same encodings as the USB `DeviceInfo` message: `crates/sp1der-proto/src/info.rs`. The other header fields are file-only and live in `sp1der-core`.
 
 ## Conventions
 
 - All integers are little-endian.
-- Timestamps are nanoseconds since the capture started (u64, about 584 years of range).
+- Timestamps are nanoseconds since the capture started (u64, about 584 years of range). For a capture from the analyzer, the capture starts at the trigger, so records keep the timestamps the device sent ([USB timebase](usb-protocol.md#timebase)).
 - Strings are UTF-8, not NUL-terminated.
 
 ## Layout
@@ -31,11 +31,11 @@ Each field is `tag` (u16), `len` (u16), then `len` bytes of value. Fields may ap
 
 | Tag | Name | Value | Meaning |
 | --- | --- | --- | --- |
-| 1 | start time | i64 (8 bytes) | Capture start, Unix time in nanoseconds (UTC). |
+| 1 | start time | i64 (8 bytes) | Capture start, Unix time in nanoseconds (UTC). For an analyzer capture this is the trigger's wall-clock time, as estimated by the host (accurate to about 1 ms). |
 | 2 | nominal clock | u32 (4 bytes) | Nominal EXI clock the capture was set up for, in Hz. Informational only; the per-transaction clock is measured. |
 | 3 | source | UTF-8 | What produced the capture, e.g. `sp1der-fw` or `synthetic seed=1`. |
-| 4 | firmware | UTF-8 | Analyzer firmware version, when the capture came from hardware. |
-| 5 | pin map | 2 bytes per entry | `(signal, gpio)` pairs: which analyzer GPIO sampled which signal. |
+| 4 | firmware | UTF-8 | Analyzer firmware version, when the capture came from hardware. The same bytes as in the device's `DeviceInfo`. |
+| 5 | pin map | 2 bytes per entry | `(signal, gpio)` pairs: which analyzer GPIO sampled which signal. The same bytes as in the device's `DeviceInfo`. |
 
 Signal ids in the pin map: 0 CLK, 1 DO, 2 DI, 3 CS, 4 INT, 5 EXTIN, 6 SPARE0, 7 SPARE1. Other ids are kept and shown as `sigN`.
 
@@ -52,6 +52,8 @@ Each record is a 5-byte prefix, then a body:
 | body length | body |
 
 Readers skip bodies of unknown kinds (and keep them, so a file round-trips unchanged). New record kinds therefore need only a minor version bump.
+
+The USB protocol also defines kinds `0x03` (edge), `0x04` (power) and `0x05` (raw); see [usb-protocol.md](usb-protocol.md#capture-records). The 1.0 reader keeps them as unknown records. When `sp1der-core` starts writing or interpreting them, this format becomes 1.1 and they are specified here.
 
 ### Kind 0x01: transaction
 
