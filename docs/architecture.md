@@ -44,6 +44,8 @@ Rough parts cost is $30 to $35 per board, before the DUT. Verify at layout time.
 
 Rust on embassy-rp, with PIO programs written using the `pio` crate. The wire format comes from `sp1der-proto`, the same crate the host uses. If the Rust bench milestone (M1) fails, C with the Pico SDK is the fallback.
 
+A compile-only skeleton exists in `crates/sp1der-fw`: pin assignment, draft PIO programs (protocol capture and the self-test generator), the DMA ring buffer, the self-test safety checks, and the capture interface answering every command. Its [README](../crates/sp1der-fw/README.md) describes the design, the pins, the known limits, and why the PIO programs are tested on hardware: no PIO simulator found supports the RP2350 features they use. M1 validates it.
+
 The core idea is **capturing in step with the EXI clock** instead of oversampling it. A PIO state machine waits for each active CLK edge and shifts in the data lines. The goal is bit-exact capture of 32 MHz traffic without a very high sample rate. Whether the RP2350 has enough timing margin at 32 MHz is an open question that M1 settles.
 
 | Mode | How it samples | For | Limits |
@@ -170,7 +172,7 @@ M0 and M1 need no console. M2 can run alongside them.
 
 - **Sampling at 32 MHz.** PIO input latency may leave too little margin. Fallbacks: input-synchronizer bypass, overclocking, or splitting DO and DI across state machines. M1 answers this.
 - **Rust firmware maturity.**
-  - **Executor stall:** [embassy#6015](https://github.com/embassy-rs/embassy/issues/6015) (several `Pio` instances combined with `main` returning) reproduces on the embassy-rp 0.10 release and is reported fixed on git main. Keep `main` alive, and pin a release that includes the fix.
+  - **Executor stall:** [embassy#6015](https://github.com/embassy-rs/embassy/issues/6015) (several `Pio` instances combined with `main` returning) reproduces on the embassy-rp 0.10 release and is reported fixed on git main. No release has the fix yet, so the firmware pins embassy-rp 0.10.0 and keeps `main` alive. Move to a release with the fix when one comes out.
   - **Debug probe:** there's no drop-in Rust debugprobe firmware. Build CMSIS-DAP and SWD on [probe-rs/dap-rs](https://github.com/probe-rs/dap-rs) together with embassy-usb's CMSIS-DAP v2 class.
   - **Stability:** the APIs are pre-1.0.
   - **Fallback:** M1 is the checkpoint, and C is the fallback.

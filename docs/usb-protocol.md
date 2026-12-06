@@ -25,7 +25,8 @@ The analyzer is one composite USB device with three functions:
 
 - CMSIS-DAP v2 is also a vendor-specific (`FF`) interface. Hosts find the capture interface by the full class, subclass and protocol triple (`usb::is_capture_interface`), never by interface number or by class alone. Its interface string never contains `CMSIS-DAP`, so probe-rs never mistakes it for a probe.
 - The protocol byte `01` identifies the framing below, not the protocol version. The version travels in every frame.
-- The capture interface is meant to be claimed through WebUSB as well as natively, so the firmware will add WebUSB and Microsoft OS 2.0 descriptors (Windows then binds WinUSB with no driver install). Those descriptors, and the USB vendor and product IDs, are not defined yet. They will be added to `sp1der_proto::usb` with the firmware (M1).
+- The capture interface is meant to be claimed through WebUSB as well as natively, so the firmware will add WebUSB and Microsoft OS 2.0 descriptors (Windows then binds WinUSB with no driver install). Those descriptors are not defined yet; they will be added to `sp1der_proto::usb` with the firmware (M1).
+- The USB vendor and product IDs (`VENDOR_ID`, `PRODUCT_ID`), manufacturer and product strings are in `sp1der_proto::usb`. The IDs are provisional: `1209`:`0001` is a [pid.codes](https://pid.codes) test ID, for development only, to be replaced by an allocated product ID before boards are distributed. Hosts may use them to list candidate devices, but still find the capture interface by its class triple.
 
 ## Transport
 
@@ -457,7 +458,7 @@ Rules:
 
 A host that sees a part that doesn't continue the record in progress (wrong record, wrong offset, or not the next `seq`), or another message in the middle of a record, drops the partial record and reports it as lost. `RecordAssembler` in `sp1der-proto` checks these rules.
 
-The device sends records with `send_record_frames`, which encodes each frame, parts included, straight into one `MAX_FRAME_LEN` buffer (`encode_frame_in_place`), so a send needs no other buffer. `send_record` and `encode_frame` do the same with temporary stack buffers, for hosts and tests.
+The device sends records with `send_record_frames`, which encodes each frame, parts included, straight into one `MAX_FRAME_LEN` buffer (`encode_frame_in_place`), so a send needs no other buffer. `RecordFrames` produces the same frames one call at a time, for a sender that must wait between frames (the firmware's async USB writes). Both refuse a record over `MAX_RECORD_BODY`. `send_record` and `encode_frame` do the same with temporary stack buffers, for hosts and tests.
 
 ## Capture records
 
