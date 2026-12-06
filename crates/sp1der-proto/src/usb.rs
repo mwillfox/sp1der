@@ -8,9 +8,28 @@
 //! class, subclass and protocol triple, never by interface number or by
 //! class alone, and its interface string must not contain "CMSIS-DAP".
 //!
-//! Vendor and product IDs, and the WebUSB and Microsoft OS 2.0 descriptors
-//! (which let browsers and Windows use the interface without a driver),
-//! are defined here when the firmware (M1) needs them.
+//! The WebUSB and Microsoft OS 2.0 descriptors (which let browsers and
+//! Windows use the interface without a driver) are defined here when the
+//! firmware needs them (M1).
+
+/// USB vendor ID of the analyzer: pid.codes (`0x1209`).
+///
+/// Provisional, like [`PRODUCT_ID`]: hosts may use the pair to list
+/// candidate devices, but must still find the capture interface by its
+/// class triple ([`is_capture_interface`]).
+pub const VENDOR_ID: u16 = 0x1209;
+
+/// USB product ID of the analyzer.
+///
+/// Provisional: `0x0001` is a pid.codes test ID, for development only. It
+/// is replaced by an allocated product ID before boards are distributed.
+pub const PRODUCT_ID: u16 = 0x0001;
+
+/// USB manufacturer string.
+pub const MANUFACTURER: &str = "SP1der";
+
+/// USB product string.
+pub const PRODUCT: &str = "SP1der analyzer";
 
 /// `bInterfaceClass` of the capture interface: vendor-specific.
 pub const CAPTURE_CLASS: u8 = 0xFF;
