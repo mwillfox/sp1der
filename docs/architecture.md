@@ -9,12 +9,15 @@ Facts about the EXI bus that this design depends on are tracked separately, with
 
 ## Hardware: the SP1der dev board
 
-The board plugs into SP1 with no console modification. A single USB-C cable runs from the back of the console to the host. It carries captures, DUT flashing and debugging, and DUT logs.
+The board plugs into SP1 with no console modification. A single micro-USB cable runs from the analyzer's Pico 2 to the host. It carries captures, DUT flashing and debugging, and DUT logs.
 
 ### Board blocks
 
-- **SP1 edge connector and outline.** Board thickness, key, gold fingers and bevel come from the open ETH2GC and SD2SP2 designs, then get checked on a real console. The board may extend out of the back of the console so the modules sit outside the bay.
-- **Analyzer.** A castellated RP2350 module with USB-C, soldered down. It is powered from USB only, so it runs while the console is off, can capture from the moment the console powers on, and never loads the console's 3.3 V rail. A bare RP2350 is a possible v2.
+- **SP1 edge connector and outline.** Board thickness, outline, gold fingers and orientation marking come from open SP1 board designs (see [exi-facts.md](exi-facts.md#edge-connector-geometry)), then get checked on a real console. The open designs have no keying notch and give no bevel data.
+- **Mechanical envelope.** SP1 is the longest port on the underside of the console, under its front right. Nothing may protrude from the back or the sides of the console.
+  - **Analyzer section:** must fit entirely within the SP1 bay's footprint and height allowance, with its USB connector where a Broadband Adapter's network jack sits. The bay dimensions are still to be measured.
+  - **DUT section:** a socketed DUT is expected to be taller than the bay allows, so it may stand proud of the console's underside. With a DUT fitted, the console is used standing on its side. Without a DUT, the console sits flat as normal.
+- **Analyzer.** A standard Raspberry Pi Pico 2 (RP2350, micro-USB), soldered down by its castellated edges (socketing it is an open question, below), with its micro-USB port at the network-jack position. A standard Pico 2 is the easiest RP2350 board to source. The RP2350's USB is full-speed (12 Mbit/s) whatever the connector, so a USB-C module would add cost and sourcing trouble without more bandwidth. The analyzer is powered from USB only, so it runs while the console is off, can capture from the moment the console powers on, and never loads the console's 3.3 V rail. A bare RP2350 is a possible v2.
 - **Tap buffer.** A 74LVC244A with power-off isolation (Ioff), powered from the analyzer's 3.3 V. Series resistors (about 33 to 100 Ω, tuned on the bench) sit next to the edge connector to keep stubs short.
   - **Channels:** CLK, DO, DI, CS, INT, EXTIN, plus two spares.
 - **DUT socket.** A 2x20 socket for a Pico 2 W, wired directly to SP1's CLK, DO, DI, CS and INT. A jumper selects whether the DUT is powered from the console's 3.3 V or from the analyzer side.
@@ -22,7 +25,7 @@ The board plugs into SP1 with no console modification. A single USB-C cable runs
   - **Pins:** CLK, DO, DI, CS, INT; DUT 3.3 V (×2, through the current monitor); SWDIO, SWCLK, UART TX/RX, RESET, BOOT; 2 reserved; 5 GND, one next to CLK.
   - **Reserved pins:** unconnected in v1. In v1.1 they become JTAG's TDI and TDO, while SWCLK and SWDIO double as TCK and TMS, so the pinout doesn't change.
   - **Usage:** use the socket or the port, never both.
-- **Debug probe.** The DUT's SWD and UART go to the analyzer, which exposes CMSIS-DAP and a UART bridge over the same USB-C cable.
+- **Debug probe.** The DUT's SWD and UART go to the analyzer, which exposes CMSIS-DAP and a UART bridge over the same USB cable.
 - **DUT power monitor.** The DUT's supply runs through a shunt read by an INA219-class monitor at about 1 to 2 kHz. Readings are timestamped into the capture stream, so current lines up with EXI traffic. The monitor averages out short spikes, so its peaks are lower bounds; test points across the shunt allow a scope.
 - **Self-test header.** Jumpers link spare generator GPIOs to the buffer inputs, with series resistors as in the bench setup. Never fit them while the board is in a console, or while a DUT is fitted and not held in reset, because the DUT drives DI and INT on the same nets.
 - **Test points** on every buffered signal, plus ground.
@@ -32,7 +35,8 @@ Rough parts cost is $30 to $35 per board, before the DUT. Verify at layout time.
 **Rejected:**
 - fly-wires inside the console (requires modifying it);
 - the Hi-Speed Port (not on the EXI bus);
-- a memory-card-slot passthrough board (no source for the receptacle).
+- a memory-card-slot passthrough board (no source for the receptacle);
+- modules hanging out of the back or sides of the console (see the mechanical envelope above).
 
 **Planned for v1.1:** 4-wire JTAG on the DUT port (SWCLK/TCK, SWDIO/TMS, and the 2 reserved pins as TDI/TDO), to flash and debug ESP32 and FPGA DUTs.
 
@@ -157,10 +161,10 @@ M0 and M1 need no console. M2 can run alongside them.
 | M1 | Rust firmware (`sp1der-fw`) on a bare Pico 2: protocol capture plus self-test generator, looped back with jumpers | Bit-exact captures at every nominal speed from 1 to 32 MHz, repeated runs, zero unreported loss |
 | M2 | Console prep: confirm the model; get Swiss booting with the SD Gecko in slot A; check continuity between SP1 and slot A's CLK, DO and DI | Shared channel 0 lines confirmed |
 | M3 | SP1der board v1: design, order, assemble | Self-test passes on the board. The analyzer flashes a DUT and reads its logs over one cable. The current monitor reads a known resistor load to within a few percent. A Pico wired through the generic DUT port also flashes and runs. |
-| M4 | First real captures, with no DUT fitted | A device-ID probe of SP1 is captured (from Swiss, if the IPL doesn't probe SP1; see [exi-facts.md](exi-facts.md#open-questions)), and the real EXI clock is measured. Boot ROM and SD Gecko (slot A) reads are captured, and the SD reads match a known file. |
+| M4 | First real captures, with no DUT fitted | A device-ID probe of SP1 is captured from Swiss at startup (the PAL 1.0 IPL's startup code doesn't probe SP1; Swiss, built on libogc2, sends 2 to 4 probes; see [exi-facts.md](exi-facts.md#device-id-probe-and-bba-detection)), and the real EXI clock is measured. Boot ROM and SD Gecko (slot A) reads are captured, and the SD reads match a known file. |
 | M5 | Agent loop and release: MCP server, a Claude Code skill, and `AGENTS.md` updated with MCP and hardware-in-the-loop usage | Claude Code runs flash DUT, arm, operator prompt, wait, decode and compare, with no help beyond the power switch. Tag v0.1. |
 | M5b | Browser GUI | With only Chrome, a live capture of the SP1 device-ID probe is visible, and Firefox opens the saved file |
-| M6 | Enclosure and repeatable assembly, after M3 confirms the board outline | Every assembled unit passes `factory-test`, and the printed enclosure fits a console without sanding |
+| M6 | Enclosure and repeatable assembly, after M3 confirms the board outline | Every assembled unit passes `factory-test`. The printed enclosure fits a console without sanding, nothing protrudes from the back or sides, and the console sits flat with no DUT fitted. |
 
 ## Risks and open questions
 
@@ -171,7 +175,8 @@ M0 and M1 need no console. M2 can run alongside them.
   - **Stability:** the APIs are pre-1.0.
   - **Fallback:** M1 is the checkpoint, and C is the fallback.
 - **Mixed-target workspace.** Settled in M0 ([decision 13](decisions.md)): `sp1der-fw` gets its own Cargo workspace, excluded from the root one, so root `cargo` commands only build host and WASM crates.
-- **SP1 pinout and mechanics.** Published pin tables disagree on numbering. Copy the geometry from the ETH2GC and SD2SP2 board files, continuity-check it, and fit-test a blank board before the full order.
+- **SP1 pinout and mechanics.** Published pin tables disagree on numbering. Copy the geometry from the open SP1 board files listed in [exi-facts.md](exi-facts.md#edge-connector-geometry), continuity-check it, and fit-test a blank board before the full order.
+- **Soldered or socketed analyzer.** If the DUT headers can sit flush with the console's underside, the bay may have room for the analyzer Pico 2 on headers instead of soldered down, which would make it removable. Decide in M3, when the bay is measured and the board outline and enclosure are designed.
 - **Probe loading and back-powering.** Short stubs, the Ioff buffer, series resistors, and the DUT power jumper protect against this. Check that Swiss still boots and reads SD with the board fitted.
 - **Burst rate versus USB.** Long DMA bursts can exceed about 1 MB/s. Fallbacks: on-device compaction, narrower triggers, or a module with PSRAM.
 - **Timestamp correlation.** The scheme that ties CS-edge timestamps to data words isn't designed yet.
