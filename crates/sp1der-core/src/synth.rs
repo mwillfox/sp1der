@@ -93,7 +93,7 @@ impl Builder {
 /// Generate a synthetic capture from `seed`.
 pub fn generate(seed: u64) -> Capture {
     let speeds = NOMINAL_SPEEDS_HZ;
-    let nominal = speeds[4];
+    let nominal = speeds[4]; // 16 MHz (CLK field 4)
     let mut b = Builder {
         rng: Rng::new(seed),
         now_ns: 0,
@@ -109,8 +109,8 @@ pub fn generate(seed: u64) -> Capture {
         let inp = b.rng.bytes(4);
         b.tx(nominal, ChipSelect::NONE, 0, out, inp);
     }
-    // Command with a reply (the BBA's device ID), then a write with nothing
-    // driven on DI.
+    // Command with a reply (the BBA's device ID; synthetic: not the real
+    // probe's speed or shape), then a write with nothing driven on DI.
     b.tx(
         nominal,
         cs2,
@@ -125,7 +125,7 @@ pub fn generate(seed: u64) -> Capture {
     }
     // Different reply breaks the run.
     b.tx(nominal, cs2, 0, vec![0x80, 0, 0, 0], vec![0, 0, 0, 0x01]);
-    // A single repeat on another device: not collapsed.
+    // A single repeat on another device, at 4 MHz (CLK field 2): not collapsed.
     b.tx(speeds[2], cs1, 0, vec![0x20, 0x00], vec![]);
     b.tx(speeds[2], cs1, 0, vec![0x20, 0x00], vec![]);
     // A block read: short command, long reply.
@@ -193,7 +193,8 @@ pub struct TrafficConfig {
     /// Clock every transaction runs at, in hertz (0 means unknown).
     pub clock_hz: u32,
     /// Chip selects to spread traffic across. [`ChipSelect::NONE`] adds
-    /// bursts with no visible chip select. Empty means `[ChipSelect(0)]`.
+    /// bursts with no visible chip select. Empty means slot A only
+    /// (`[ChipSelect(SLOT_A_DEVICE)]`).
     pub devices: Vec<ChipSelect>,
     /// Number of transactions to generate.
     pub transactions: u64,
@@ -206,7 +207,7 @@ impl Default for TrafficConfig {
     fn default() -> Self {
         TrafficConfig {
             seed: FIXTURE_SEED,
-            clock_hz: NOMINAL_SPEEDS_HZ[4],
+            clock_hz: NOMINAL_SPEEDS_HZ[4], // 16 MHz (CLK field 4)
             devices: vec![ChipSelect(SLOT_A_DEVICE), ChipSelect(SP1_DEVICE)],
             transactions: 1_000,
             gap_ns: (2_000, 20_000),
@@ -235,7 +236,7 @@ impl Traffic {
     /// Start a stream. A reversed gap range is swapped.
     pub fn new(mut cfg: TrafficConfig) -> Self {
         if cfg.devices.is_empty() {
-            cfg.devices.push(ChipSelect(0));
+            cfg.devices.push(ChipSelect(SLOT_A_DEVICE));
         }
         if cfg.gap_ns.0 > cfg.gap_ns.1 {
             cfg.gap_ns = (cfg.gap_ns.1, cfg.gap_ns.0);

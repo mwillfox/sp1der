@@ -106,7 +106,7 @@ pub const BBA_ID: u32 = 0x0402_0200;
 
 /// Operator note: which memory card slot SP1der can see.
 ///
-/// Status: **not verified** ([exi-facts, "Channels and visibility"]: "From
+/// Status: **owner-research** ([exi-facts, "Channels and visibility"]: "From
 /// SP1, the CLK, DO and DI lines carry all channel 0 traffic" and "SP1
 /// cannot see memory card slot B (channel 1)", both `owner-research`).
 /// [`crate::device::OperatorAction`] adds it to every action that waits for
