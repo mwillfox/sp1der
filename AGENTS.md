@@ -4,7 +4,7 @@ This file is the canonical instruction set for every coding agent working in thi
 
 ## What this project is
 
-SP1der is an open-source EXI bus analyzer and development board for the GameCube's Serial Port 1 (SP1). It plugs into SP1 with no console modifications. It carries an RP2350 logic analyzer connected to the host over USB-C, and a socket for a device-under-test (DUT) board.
+SP1der is an open-source EXI bus analyzer and development board for the GameCube's Serial Port 1 (SP1). It plugs into SP1 with no console modifications. It carries an RP2350 logic analyzer (a Raspberry Pi Pico 2) connected to the host over USB, and a socket for a device-under-test (DUT) board.
 
 A coding agent can arm, trigger, and read captures on its own. A human operator handles only physical steps: power, discs, memory cards, and plugging the board in.
 
@@ -47,6 +47,7 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 cargo build -p sp1der-core --target wasm32-unknown-unknown   # sp1der-core must stay OS-free
 cargo build -p sp1der-proto --target thumbv8m.main-none-eabihf   # sp1der-proto must stay no_std
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
 
 cargo run -p sp1der -- decode fixtures/synthetic-basic.sp1cap --limit 20
 ```
@@ -57,6 +58,17 @@ After an intentional change to the synthetic generator, the format or the decode
 SP1DER_BLESS=1 cargo test -p sp1der-core --test fixtures
 SP1DER_BLESS=1 cargo test -p sp1der --test decode_cli
 ```
+
+### CI
+
+GitHub Actions runs two workflows on every pull request. Both should be green before the maintainer merges.
+
+- **PR title** ([.github/workflows/pr-title.yml](.github/workflows/pr-title.yml)) fails unless the PR title is a Conventional Commit using one of the types and, if present, one of the scopes listed under [Commit types, scopes, and labels](#commit-types-scopes-and-labels). The scope is optional. The check re-runs when the title is edited.
+- **Rust** ([.github/workflows/rust.yml](.github/workflows/rust.yml)) also runs on every push to `main`. It runs the commands above on stable Rust, with `--locked` where applicable: fmt, clippy and doc; tests; and the `wasm32-unknown-unknown` and `thumbv8m.main-none-eabihf` builds. An MSRV job runs `cargo check --locked --all-targets` on the `rust-version` read from the root `Cargo.toml` (currently 1.88), so changing that field is enough.
+
+The Rust workflow also has a `firmware` job that runs `cargo fmt --check`, `cargo clippy --locked -- -D warnings` and `cargo build --locked` inside `crates/sp1der-fw`. It passes with a notice while that directory does not exist. When the firmware workspace lands, commit its `Cargo.lock`. The job may also need extra tools added then, such as `flip-link`.
+
+Third-party actions are pinned to full commit SHAs, with the version in a comment. Update the SHA and the comment together.
 
 ## Hard rules
 
