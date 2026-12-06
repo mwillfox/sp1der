@@ -44,11 +44,15 @@ pub struct DeviceArgs {
     sim_seed: u64,
 
     /// Nominal clock of synthetic traffic, e.g. 16MHz, 500kHz or 4000000.
+    // The default is `TrafficConfig::default().clock_hz`, from
+    // `sp1der_core::exi::NOMINAL_SPEEDS_HZ`; a test checks they agree.
     #[arg(long, default_value = "16MHz", value_parser = parse_hz, requires = "sim", help_heading = "Simulator")]
     sim_clock: u32,
 
     /// Chip selects of synthetic traffic: comma-separated device numbers,
     /// "none" for traffic with no chip select.
+    // The default is `TrafficConfig::default().devices`: slot A and SP1, from
+    // `sp1der_core::exi`; a test checks they agree.
     #[arg(long, default_value = "0,2", value_parser = parse_devices, requires = "sim", help_heading = "Simulator")]
     sim_devices: Devices,
 
@@ -859,6 +863,22 @@ mod tests {
         );
         assert!(parse_devices("255").is_err());
         assert!(parse_devices("+2").is_err());
+    }
+
+    /// The `--sim-clock` and `--sim-devices` defaults are strings, so check
+    /// them against the `sp1der_core::exi` constants behind `TrafficConfig`.
+    #[test]
+    fn sim_defaults_match_traffic_config() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            device: DeviceArgs,
+        }
+        let cli = Cli::try_parse_from(["sp1der", "--sim"]).unwrap();
+        let traffic = TrafficConfig::default();
+        assert_eq!(cli.device.sim_clock, traffic.clock_hz);
+        assert_eq!(cli.device.sim_devices.0, traffic.devices);
     }
 
     /// A device that never finishes; abort fails unless `abort_works`.
