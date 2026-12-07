@@ -6,7 +6,12 @@
 # mixes targets. See decision 13 in docs/decisions.md.
 [workspace]
 resolver = "3"
-members = ["crates/sp1der-proto", "crates/sp1der-core", "crates/sp1der"]
+members = [
+    "crates/sp1der-proto",
+    "crates/sp1der-capture",
+    "crates/sp1der-core",
+    "crates/sp1der",
+]
 exclude = ["crates/sp1der-fw"]
 
 [workspace.package]

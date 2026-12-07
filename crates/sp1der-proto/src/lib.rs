@@ -56,8 +56,8 @@ pub use crc::crc32;
 pub use device::{
     Armed, AssemblyError, DeviceInfo, DeviceMessage, DeviceState, ErrorKind, ErrorReport,
     FinishReason, Finished, MAX_PART_CHUNK, MAX_RECORD_BODY, MAX_RECORD_BODY_IN_MESSAGE,
-    PartProgress, RecordAssembler, RecordPart, Refusal, Status, Triggered, VersionInfo, capability,
-    device_type, send_record, send_record_frames,
+    PartProgress, RecordAssembler, RecordFrames, RecordPart, Refusal, Status, Triggered,
+    VersionInfo, capability, device_type, send_record, send_record_frames,
 };
 pub use error::{DecodeError, EncodeError};
 pub use frame::{
