@@ -51,7 +51,7 @@ Looked up on 2026-12-06. Fab rules change, so re-check the quote page before ord
 Options, best first:
 
 1. **Order without a bevel and break the edge by hand (recommended for r1).** All that's needed is a light edge break, not a full bevel, so the square corner doesn't catch the console's contact springs.
-   - **How much.** Take off about 0.15 to 0.2 mm on each face, so the chamfer runs back no more than 0.3 mm from the tip. The fingers start about 0.6 mm from the tip, which leaves about 0.3 mm of margin.
+   - **How much.** Take off about 0.15 to 0.2 mm on each face. At 30° that runs back about 0.26 to 0.35 mm from the tip (run-back = depth / tan 30°). The fingers start about 0.6 mm from the tip, which leaves at least 0.25 mm of margin.
    - **How.** Wet a sheet of 600 grit paper on a flat surface. Hold the board at about 30° to it, tip down. Stroke so the grit moves from the fingers toward the tip and off the edge, never into the finger ends. A few light strokes per face, then round the two tip corners slightly.
    - **Dust.** FR-4 dust is glass fibre and epoxy. Sand wet, or wear a dust mask, and wipe the board with isopropyl alcohol afterwards.
    - **Check.** Under a loupe, the strip of bare board or solder mask between the tip and the finger ends must still be intact on both faces. If the chamfer reaches a finger, it strips the gold and nickel off the finger's end and can lift a copper burr that snags or shorts in the connector.
