@@ -21,7 +21,7 @@ use pio::{
 pub const MAX: usize = RP2040_MAX_PROGRAM_SIZE;
 
 /// PIO IRQ flag that the CS watcher raises when a chip select window
-/// starts and the sampler clears when it has marked it. Flags 4 to 7 are
+/// starts and the sampler clears once it has marked it. Flags 4 to 7 are
 /// internal to the PIO block and never interrupt the CPU.
 pub const WINDOW_FLAG: u8 = 4;
 
@@ -34,11 +34,22 @@ pub const MARKER: u8 = 0b0010;
 /// On each sampling edge of CLK it shifts in one 4-bit sample: CLK, DO, DI
 /// and CS (`IN` base = CLK). CLK was just seen high, so bit 0 is 1 in every
 /// sample; the sampler's other nibbles (padding 0000 and the marker 0010)
-/// have bit 0 clear. A sample whose CLK bit reads 0 came too late after
-/// the edge and is lost as padding: M1 measures the margin. After each
-/// sample, if the CS watcher has flagged a new chip select window, it
-/// clears the flag and shifts in [`MARKER`]: the window started before the
-/// check, so normally just before the sample in front of the marker.
+/// have bit 0 clear. A sample whose CLK bit reads 0 came too late after the
+/// edge and is lost as padding: M1 measures the margin.
+///
+/// **Window markers.** After each sample it checks whether the CS watcher
+/// has flagged a new chip select window. If so, the next loop takes its
+/// sample, then shifts in [`MARKER`] and clears the flag. So the marker
+/// follows the second sample after the flag was seen, and the window's first
+/// sample is normally the second sample before the marker. The parser holds
+/// two samples back for this.
+///
+/// **Timing.** Every path runs at most 3 instructions between the edge
+/// that ends a `wait 1` and the next `wait 0`. The marker work is split
+/// across two loops instead of being done in one. So at 150 MHz the
+/// `wait 0` always comes while CLK is still low, at clock rates up to about
+/// 30 MHz: the low half of a 27 MHz period runs from 2.8 to 5.6 system
+/// clocks after the edge, and the `wait 0` issues 4 to 5 clocks after it.
 ///
 /// ISR shifts right with autopush at 32 bits, so a word holds 8 nibbles,
 /// oldest in bits 0 to 3. A partial word pushed early (by the CPU's
@@ -56,8 +67,11 @@ pub const MARKER: u8 = 0b0010;
 ///     in pins, 4             ; CLK DO DI CS
 ///     mov x, status          ; all ones while the window flag is set
 ///     jmp !x sample
-///     irq clear 4
+///     wait 0 jmppin          ; flagged: one more sample, then the marker
+///     wait 1 jmppin
+///     in pins, 4
 ///     in y, 4                ; marker
+///     irq clear 4
 /// .wrap
 /// ```
 pub fn sampler() -> Program<MAX> {
@@ -73,8 +87,11 @@ pub fn sampler() -> Program<MAX> {
     a.r#in(InSource::PINS, 4);
     a.mov(MovDestination::X, MovOperation::None, MovSource::STATUS);
     a.jmp(JmpCondition::XIsZero, &mut sample);
-    a.irq(true, false, WINDOW_FLAG, IrqIndexMode::DIRECT);
+    a.wait(0, WaitSource::JMPPIN, 0, false);
+    a.wait(1, WaitSource::JMPPIN, 0, false);
+    a.r#in(InSource::PINS, 4);
     a.r#in(InSource::Y, 4);
+    a.irq(true, false, WINDOW_FLAG, IrqIndexMode::DIRECT);
     // The wrap source label goes after the last instruction.
     a.bind(&mut wrap_source);
     a.assemble_with_wrap(wrap_source, wrap_target)
@@ -169,7 +186,7 @@ pub fn cs_watcher() -> Program<MAX> {
 /// the rising (sampling) edge, deasserts CS and holds it for a gap.
 ///
 /// One bit takes 2 state machine cycles, so the EXI clock is half the
-/// state machine clock. The first clock edge comes 8 state machine cycles
+/// state machine clock. The first clock edge comes 9 state machine cycles
 /// after CS asserts, at least as long as the CS watcher needs to flag the
 /// window (see the limits in [`crate::parser`]).
 ///
@@ -212,3 +229,28 @@ pub const PUSH_NOBLOCK: u16 = pio::InstructionOperands::PUSH {
     block: false,
 }
 .encode();
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn programs_fit_their_pio_blocks() {
+        // PIO0 holds the sampler and the CS watcher; PIO1 the generator.
+        assert!(sampler().code.len() + cs_watcher().code.len() <= MAX);
+        assert!(generator().code.len() <= MAX);
+    }
+
+    #[test]
+    fn sampler_wraps_to_its_first_wait() {
+        let p = sampler();
+        assert_eq!(p.wrap.target, 1);
+        assert_eq!(usize::from(p.wrap.source), p.code.len() - 1);
+        assert_eq!(p.version, pio::PioVersion::V1);
+    }
+
+    #[test]
+    fn push_noblock_encoding() {
+        assert_eq!(PUSH_NOBLOCK, 0x8000);
+    }
+}
