@@ -284,7 +284,7 @@ Limits of these checks:
 - The clock check stops once the generator runs, because the generator then drives CLK itself. A console powered on during the test is not detected by it.
 - Until the board senses SP1's 3.3 V (a hardware TODO for the board design, M3, which then sets `ConsolePowered`), the host must also get the operator to confirm the board is not in a console before every self-test, as an explicit operator action (hard rule 6).
 
-If the checks pass, the device arms a protocol capture with an immediate trigger, replies `Armed`, runs the generator, streams the captured records, and finishes with reason `SelfTestDone`. The host compares the records with the traffic it expects from the seed. The traffic pattern itself is defined with the firmware (M1).
+If the checks pass, the device arms a protocol capture with an immediate trigger, replies `Armed`, runs the generator, streams the captured records, and finishes with reason `SelfTestDone`. The host compares the records with the traffic it expects from the seed. The traffic pattern is defined in `sp1der_capture::pattern`, shared by firmware and host. It is provisional until M1.
 
 ### `0x05` SetPower
 

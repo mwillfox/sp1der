@@ -79,6 +79,8 @@ jobs:
       - run: cargo build --locked -p sp1der-core --target wasm32-unknown-unknown
       # sp1der-proto must stay no_std.
       - run: cargo build --locked -p sp1der-proto --target thumbv8m.main-none-eabihf
+      # So must sp1der-capture, which the firmware builds on.
+      - run: cargo build --locked -p sp1der-capture --target thumbv8m.main-none-eabihf
 
   msrv:
     name: MSRV check

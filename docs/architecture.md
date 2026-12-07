@@ -44,7 +44,7 @@ Rough parts cost is $30 to $35 per board, before the DUT. Verify at layout time.
 
 Rust on embassy-rp, with PIO programs written using the `pio` crate. The wire format comes from `sp1der-proto`, the same crate the host uses. If the Rust bench milestone (M1) fails, C with the Pico SDK is the fallback.
 
-A compile-only skeleton exists in `crates/sp1der-fw`: pin assignment, draft PIO programs (protocol capture and the self-test generator), the DMA ring buffer, the self-test safety checks, and the capture interface answering every command. Its [README](../crates/sp1der-fw/README.md) describes the design, the pins, the known limits, and why the PIO programs are tested on hardware: no PIO simulator found supports the RP2350 features they use. M1 validates it.
+A compile-only skeleton exists in `crates/sp1der-fw`: pin assignment, draft PIO programs (protocol capture and the self-test generator), the DMA ring buffer, the self-test safety checks, and the capture interface answering every command. Its hardware-independent half (PIO programs, parser, EXI assumptions, self-test traffic) is the `sp1der-capture` crate, unit-tested on the host. The firmware [README](../crates/sp1der-fw/README.md) describes the design, the pins, the known limits, and why the PIO programs are tested on hardware: no PIO simulator found supports the RP2350 features they use. M1 validates it.
 
 The core idea is **capturing in step with the EXI clock** instead of oversampling it. A PIO state machine waits for each active CLK edge and shifts in the data lines. The goal is bit-exact capture of 32 MHz traffic without a very high sample rate. Whether the RP2350 has enough timing margin at 32 MHz is an open question that M1 settles.
 
@@ -77,6 +77,7 @@ The host and WASM crates share the root Cargo workspace. The firmware is a separ
 | Crate | What it is |
 | --- | --- |
 | `sp1der-proto` | Wire format shared by firmware and host: USB packets, capture records, command set. `no_std`. |
+| `sp1der-capture` | Hardware-independent half of the firmware's capture: PIO programs, stream parser, EXI assumptions, self-test traffic. `no_std`, tested on the host. |
 | `sp1der-fw` | Analyzer firmware (above). |
 | `sp1der-core` | `.sp1cap` file format, generic EXI decoder, and device decoders (SD-in-SPI, boot ROM, RTC/SRAM, BBA). No OS dependencies, so it also builds for WASM. |
 | `sp1der` | One binary: the CLI, plus `sp1der mcp` (an MCP server over stdio, using the official Rust SDK `rmcp`). USB access through `nusb`. |

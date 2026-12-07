@@ -26,6 +26,7 @@ All SP1der code lives in this repository. The host and WASM crates form the root
 | Path | Crate / content | Notes |
 | --- | --- | --- |
 | `crates/sp1der-proto` | Wire format shared by firmware and host: USB packets, capture records, command set | `no_std`. The **only** place a byte that crosses USB is defined. |
+| `crates/sp1der-capture` | Hardware-independent half of the firmware's capture: PIO programs, stream parser, EXI assumptions, self-test traffic | `no_std`, root workspace member, so `cargo test` covers it. The firmware and (later) the host self-test use it. |
 | `crates/sp1der-fw` | Analyzer firmware (embassy-rp): PIO capture, DMA, USB today; debug probe and current monitor later. A compile-only skeleton until M1; see its [README](crates/sp1der-fw/README.md). | Own Cargo workspace, target `thumbv8m.main-none-eabihf`, own `Cargo.lock`. Build from inside its directory. |
 | `crates/sp1der-core` | `.sp1cap` format, generic EXI decoder, device decoders (SD-in-SPI, boot ROM, RTC/SRAM, BBA), the `Device` interface and the simulated device (`device`, `device::sim`) | No OS dependencies, so it also builds for `wasm32-unknown-unknown` |
 | `crates/sp1der` | One binary: the CLI (`sp1der decode`, `info`, `capture` today), plus `sp1der mcp` later (an MCP server over stdio, using `rmcp`) | USB access through `nusb` (later) |
@@ -47,6 +48,7 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 cargo build -p sp1der-core --target wasm32-unknown-unknown   # sp1der-core must stay OS-free
 cargo build -p sp1der-proto --target thumbv8m.main-none-eabihf   # sp1der-proto must stay no_std
+cargo build -p sp1der-capture --target thumbv8m.main-none-eabihf # so must sp1der-capture
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
 
 cargo run -p sp1der -- decode fixtures/synthetic-basic.sp1cap --limit 20
@@ -76,14 +78,14 @@ cargo build --locked --release
 cargo run --release   # flash with probe-rs and stream the defmt log
 ```
 
-Changes to `sp1der-proto` must keep the firmware building: run these too when you touch it.
+Changes to `sp1der-proto` or `sp1der-capture` must keep the firmware building: run these too when you touch them.
 
 ### CI
 
 GitHub Actions runs two workflows on every pull request. Both should be green before the maintainer merges.
 
 - **PR title** ([.github/workflows/pr-title.yml](.github/workflows/pr-title.yml)) fails unless the PR title is a Conventional Commit using one of the types and, if present, one of the scopes listed under [Commit types, scopes, and labels](#commit-types-scopes-and-labels). The scope is optional. The check re-runs when the title is edited.
-- **Rust** ([.github/workflows/rust.yml](.github/workflows/rust.yml)) also runs on every push to `main`. It runs the commands above on stable Rust, with `--locked` where applicable: fmt, clippy and doc; tests; and the `wasm32-unknown-unknown` and `thumbv8m.main-none-eabihf` builds. An MSRV job runs `cargo check --locked --all-targets` on the `rust-version` read from the root `Cargo.toml` (currently 1.88), so changing that field is enough.
+- **Rust** ([.github/workflows/rust.yml](.github/workflows/rust.yml)) also runs on every push to `main`. It runs the commands above on stable Rust, with `--locked` where applicable: fmt, clippy and doc; tests; and the `wasm32-unknown-unknown` and `thumbv8m.main-none-eabihf` builds (sp1der-proto and sp1der-capture). An MSRV job runs `cargo check --locked --all-targets` on the `rust-version` read from the root `Cargo.toml` (currently 1.88), so changing that field is enough.
 
 The Rust workflow also has a `firmware` job that runs `cargo fmt --check`, `cargo clippy --locked -- -D warnings`, `cargo build --locked` and `cargo build --locked --release` inside `crates/sp1der-fw`. It needs no extra tools: the stack guard uses the Cortex-M33's MSPLIM register instead of `flip-link`.
 
