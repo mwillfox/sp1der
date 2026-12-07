@@ -3,19 +3,24 @@
 //! drains the watcher into an event queue.
 //!
 //! **Ring buffer.** DMA channel 0 copies sampler words into [`RING`]
-//! (384 KiB) and chains to channel 1, which writes the ring's start address
+//! (256 KiB) and chains to channel 1, which writes the ring's start address
 //! back into channel 0's write-address trigger register, so channel 0
 //! starts the next lap at once. (The DMA's own address wrapping only
 //! covers rings up to 32 KiB.) Each lap raises `DMA_IRQ_1`, which counts
 //! laps, so the writer's position is exact even when the CPU falls behind.
-//! The DMA never waits for the reader: when the writer gets more than a
-//! ring ahead, unread data was overwritten, and the capture loop reports
-//! an overflow record and resynchronizes. Loss is never silent.
+//! The DMA never waits for the reader: [`Capture::next_word`] refuses a
+//! word the writer has lapped, before and after reading it, so an overrun
+//! is always reported.
 //!
 //! **Events.** The CS watcher's RX FIFO raises `PIO0_IRQ_1` when it is not
 //! empty; the handler moves each word, stamped with the device clock, into
-//! [`EVENTS`]. A full queue, or a state machine that stalled on a full RX
-//! FIFO, is also reported as an overflow.
+//! [`EVENTS`] (16,384 events, 128 KiB). The parser takes events only when
+//! it needs them, so they wait here, in step with the words in the ring.
+//!
+//! **Loss.** A ring overrun, a full event queue, or a state machine stalled
+//! on a full RX FIFO is data loss. The engine then restarts both streams
+//! together ([`Capture::restart`]) and reports an overflow record. Loss is
+//! never silent, and the two streams never stay out of step.
 
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering, compiler_fence};
 
@@ -29,15 +34,17 @@ use embassy_rp::pio::{
     StatusSource,
 };
 use embassy_time::Instant;
+use sp1der_capture::parser::{CsEvent, Parser};
+use sp1der_capture::programs;
 
-use crate::parser::CsEvent;
-use crate::{pins, programs};
+use crate::pins;
 
-/// Ring buffer size in 32-bit words: 384 KiB.
-pub const RING_WORDS: usize = 96 * 1024;
+/// Ring buffer size in 32-bit words: 256 KiB.
+pub const RING_WORDS: usize = 64 * 1024;
 
-/// Ring buffer size in bytes, as reported in `DeviceInfo`.
-pub const RING_BYTES: u32 = (RING_WORDS * 4) as u32;
+/// Capture buffering reported in `DeviceInfo`: the sample ring plus the
+/// event queue.
+pub const BUFFER_BYTES: u32 = (RING_WORDS * 4 + EventQueue::LEN * 8) as u32;
 
 /// The capture ring. Atomics, so the CPU reads words the DMA writes
 /// without `unsafe`; the DMA bypasses them.
@@ -49,8 +56,10 @@ static RING_START: AtomicU32 = AtomicU32::new(0);
 /// Completed DMA laps of the ring.
 static LAPS: AtomicU32 = AtomicU32::new(0);
 
-const DATA_CH: usize = 0;
-const CTRL_CH: usize = 1;
+/// DMA channels of the ring. The panic path stops them too.
+pub const DATA_CH: usize = 0;
+/// See [`DATA_CH`].
+pub const CTRL_CH: usize = 1;
 const SAMPLER_SM: usize = 0;
 const WATCHER_SM: usize = 1;
 
@@ -79,7 +88,9 @@ pub struct EventQueue {
 }
 
 impl EventQueue {
-    const LEN: usize = 256;
+    /// Capacity: enough for windows averaging 32 samples (4 bytes) when the
+    /// ring is full.
+    pub const LEN: usize = 16 * 1024;
 
     const fn new() -> Self {
         EventQueue {
@@ -104,18 +115,21 @@ impl EventQueue {
         self.head.store(head.wrapping_add(1), Ordering::Release);
     }
 
-    fn pop(&self) -> Option<(u32, u32)> {
+    fn peek(&self) -> Option<(u32, u32)> {
         let tail = self.tail.load(Ordering::Relaxed);
         if tail == self.head.load(Ordering::Acquire) {
             return None;
         }
         let i = tail as usize % Self::LEN;
-        let item = (
+        Some((
             self.words[i].load(Ordering::Relaxed),
             self.stamps[i].load(Ordering::Relaxed),
-        );
+        ))
+    }
+
+    fn pop(&self) {
+        let tail = self.tail.load(Ordering::Relaxed);
         self.tail.store(tail.wrapping_add(1), Ordering::Release);
-        Some(item)
     }
 
     fn clear(&self) {
@@ -125,7 +139,7 @@ impl EventQueue {
     }
 }
 
-/// CS watcher events waiting for the engine.
+/// CS watcher events waiting for the parser.
 pub static EVENTS: EventQueue = EventQueue::new();
 
 /// `PIO0_IRQ_1`: moves CS watcher events into [`EVENTS`].
@@ -150,6 +164,10 @@ pub enum Loss {
     FifoStall,
     /// The event queue was full.
     EventQueue,
+    /// Sampler markers and CS events stopped pairing.
+    Desync,
+    /// The capture loop gave up on unread data (time budget at the end).
+    Unread,
 }
 
 /// The protocol capture hardware.
@@ -160,12 +178,14 @@ pub struct Capture {
     _dma: (Peri<'static, DMA_CH0>, Peri<'static, DMA_CH1>),
     /// Where the programs start.
     origins: (u8, u8),
-    /// Words the DMA has written, ever (this capture).
+    /// Words the DMA has written in this segment.
     writer: u64,
-    /// Words the parser has read.
+    /// Words the parser has read in this segment.
     reader: u64,
-    /// When the state machines started.
-    started: Instant,
+    /// When the capture's state machines first started.
+    first_start: Instant,
+    /// When they last (re)started: the start of this segment.
+    segment_start: Instant,
 }
 
 impl Capture {
@@ -209,6 +229,7 @@ impl Capture {
         pac::PIO0.irqs(1).inte().write(|w| w.set_sm1_rxnempty(true));
         pac::DMA.inte(1).write_value(1 << DATA_CH);
 
+        let now = Instant::now();
         Capture {
             _common: common,
             origins: (sampler_prog.origin, watcher_prog.origin),
@@ -217,22 +238,39 @@ impl Capture {
             _dma: dma,
             writer: 0,
             reader: 0,
-            started: Instant::now(),
+            first_start: now,
+            segment_start: now,
         }
     }
 
-    /// Start both state machines and the DMA, with empty buffers. Returns
-    /// the instant they started: the device time of the capture's start.
+    /// Start a capture: both state machines and the DMA, with empty
+    /// buffers. Returns the instant they started, the capture's start on
+    /// the device clock.
     pub fn start(&mut self) -> Instant {
-        self.stop();
+        self.first_start = self.start_segment();
+        self.first_start
+    }
+
+    /// Restart both streams together after data loss: stop everything,
+    /// drop every unread word and event, and start again. Returns the new
+    /// segment's start in nanoseconds since the capture started, for
+    /// [`Parser::resync`].
+    pub fn restart(&mut self) -> u64 {
+        let at = self.start_segment();
+        (at - self.first_start).as_micros() * 1000
+    }
+
+    fn start_segment(&mut self) -> Instant {
+        self.halt();
+        stop_dma();
         self.sampler.clear_fifos();
         self.watcher.clear_fifos();
         self.sampler.restart();
         self.watcher.restart();
-        // Jump back to the programs' first instruction (it sets up X/Y).
         let (origin_s, origin_w) = self.origins;
         // SAFETY: both state machines are stopped; a jump to their
-        // program's first instruction is a valid state.
+        // program's first instruction (which sets up X and Y) is a valid
+        // state.
         unsafe {
             self.sampler.exec_jmp(origin_s);
             self.watcher.exec_jmp(origin_w);
@@ -242,6 +280,7 @@ impl Capture {
         EVENTS.clear();
 
         LAPS.store(0, Ordering::Release);
+        pac::DMA.ints(1).write_value(1 << DATA_CH);
         self.writer = 0;
         self.reader = 0;
         start_dma();
@@ -249,31 +288,34 @@ impl Capture {
         let mut batch = PioBatch::new();
         batch.set_enable(&mut self.sampler, true);
         batch.set_enable(&mut self.watcher, true);
-        self.started = Instant::now();
+        self.segment_start = Instant::now();
         batch.execute();
-        self.started
+        self.segment_start
     }
 
-    /// Stop the state machines and the DMA. Words already in the ring stay
-    /// readable.
+    /// Stop the state machines, push the sampler's partial word into the
+    /// ring, and stop the DMA. Words already in the ring stay readable.
     pub fn stop(&mut self) {
-        let mut batch = PioBatch::new();
-        batch.set_enable(&mut self.sampler, false);
-        batch.set_enable(&mut self.watcher, false);
-        batch.execute();
-        // Push the sampler's partial word, then let the DMA take it.
+        self.halt();
         self.flush_sampler();
         stop_dma();
     }
 
-    /// When the state machines started.
-    pub fn started(&self) -> Instant {
-        self.started
+    fn halt(&mut self) {
+        let mut batch = PioBatch::new();
+        batch.set_enable(&mut self.sampler, false);
+        batch.set_enable(&mut self.watcher, false);
+        batch.execute();
     }
 
-    /// Nanoseconds since the state machines started.
+    /// When the capture's state machines first started.
+    pub fn started(&self) -> Instant {
+        self.first_start
+    }
+
+    /// Nanoseconds from the capture's start to `at`.
     pub fn since_start_ns(&self, at: Instant) -> u64 {
-        (at - self.started).as_micros() * 1000
+        (at - self.first_start).as_micros() * 1000
     }
 
     /// Push the sampler's partly filled ISR now, so the samples of a
@@ -292,56 +334,73 @@ impl Capture {
         }
     }
 
-    /// Move queued CS watcher events into the parser. Returns data loss
-    /// to report, if any.
-    pub fn drain_events(&mut self, parser: &mut crate::parser::Parser) -> Option<Loss> {
-        let now = Instant::now();
-        let now_us = now.as_micros();
-        while let Some((word, stamp)) = EVENTS.pop() {
-            // Widen the 32-bit stamp: it is at most a few ms old.
+    /// Give the parser queued events until it is full. If none was
+    /// waiting, tell it so: every event older than the last word read has
+    /// already reached the queue (the event interrupt preempts the engine).
+    pub fn pull_events(&mut self, parser: &mut Parser) {
+        let now_us = Instant::now().as_micros();
+        let segment_us = self.segment_start.as_micros();
+        let mut any = false;
+        while let Some((word, stamp)) = EVENTS.peek() {
+            // Widen the 32-bit stamp: events wait milliseconds, not hours.
             let age_us = u64::from((now_us as u32).wrapping_sub(stamp));
-            let at_us = now_us.saturating_sub(age_us);
-            let read_ns = at_us
-                .saturating_sub(self.started.as_micros())
+            let read_ns = now_us
+                .saturating_sub(age_us)
+                .saturating_sub(segment_us)
                 .saturating_mul(1000);
             if !parser.push_event(CsEvent::decode(word, read_ns)) {
-                return Some(Loss::EventQueue);
+                return;
             }
+            EVENTS.pop();
+            any = true;
         }
-        if EVENTS.overflow.swap(false, Ordering::AcqRel) {
-            return Some(Loss::EventQueue);
+        if !any {
+            parser.events_exhausted();
         }
-        None
     }
 
-    /// The next unread sampler word, or `None` if the reader caught up.
-    pub fn next_word(&mut self) -> Option<u32> {
+    /// Whether events are waiting in the queue.
+    pub fn events_waiting(&self) -> bool {
+        EVENTS.peek().is_some()
+    }
+
+    /// The next unread sampler word and when it was read (nanoseconds since
+    /// the segment started), `Ok(None)` if the reader caught up, or
+    /// `Err(Loss::RingOverrun)` if the DMA overwrote it.
+    pub fn next_word(&mut self) -> Result<Option<(u32, u64)>, Loss> {
+        let ring = RING_WORDS as u64;
         if self.reader >= self.writer && self.reader >= self.update_writer() {
-            return None;
+            return Ok(None);
+        }
+        // The word at index i is overwritten once the writer passes i + R.
+        if self.writer > self.reader + ring {
+            return Err(Loss::RingOverrun);
         }
         compiler_fence(Ordering::Acquire);
-        let word = RING[(self.reader % RING_WORDS as u64) as usize].load(Ordering::Relaxed);
+        let word = RING[(self.reader % ring) as usize].load(Ordering::Relaxed);
+        compiler_fence(Ordering::Acquire);
+        // Check again: the DMA may have overwritten it while it was read.
+        if self.update_writer() > self.reader + ring {
+            return Err(Loss::RingOverrun);
+        }
         self.reader += 1;
-        Some(word)
+        let read_ns = (Instant::now() - self.segment_start).as_micros() * 1000;
+        Ok(Some((word, read_ns)))
     }
 
-    /// Check for data loss since the last check. On a ring overrun, the
-    /// reader skips to the writer: the parser must resynchronize.
+    /// Check for data loss outside the ring: a stalled state machine or a
+    /// full event queue. Also updates the buffer level for `GetStatus`.
     pub fn check_loss(&mut self) -> Option<Loss> {
         let writer = self.update_writer();
         crate::state::BUFFER_USED.store(
             (writer.saturating_sub(self.reader) * 4).min(u64::from(u32::MAX)) as u32,
             Ordering::Relaxed,
         );
-        // A word is overwritten when the writer gets a full ring past it.
-        // Checked after reading, so a word overwritten while it was read
-        // also counts.
-        if writer > self.reader + RING_WORDS as u64 {
-            self.reader = writer;
-            return Some(Loss::RingOverrun);
-        }
         if take_stalls() {
             return Some(Loss::FifoStall);
+        }
+        if EVENTS.overflow.load(Ordering::Acquire) {
+            return Some(Loss::EventQueue);
         }
         None
     }
@@ -350,19 +409,26 @@ impl Capture {
         let start = RING_START.load(Ordering::Relaxed);
         let ring = RING_WORDS as u64;
         loop {
+            // Read in this order so the result can only fall short, never
+            // overshoot (which would report a false overrun):
+            // - `pending`: a finished lap whose interrupt has not run yet.
+            //   Read before the address, so a pending lap means the address
+            //   is already past it.
+            // - The address is at the end of the ring for a few cycles
+            //   after a lap, until channel 1 rewrites it; that position
+            //   counts as the start of the next lap.
+            // - A lap that finishes between the two reads is missed until
+            //   the next call. Waiting is safe; overshooting is not.
             let laps = LAPS.load(Ordering::Acquire);
+            let pending = pac::DMA.ints(1).read() & (1 << DATA_CH) != 0;
             let addr = pac::DMA.ch(DATA_CH).write_addr().read();
             if laps != LAPS.load(Ordering::Acquire) {
-                continue;
+                continue; // The interrupt ran in between: read again.
             }
-            let index = u64::from(addr.wrapping_sub(start) / 4).min(ring);
-            let mut writer = u64::from(laps) * ring + index;
-            // The lap finished but its interrupt has not run yet.
-            if writer < self.writer {
-                writer += ring;
-            }
-            self.writer = writer;
-            return writer;
+            let index = u64::from(addr.wrapping_sub(start) / 4).min(ring) % ring;
+            let writer = (u64::from(laps) + u64::from(pending)) * ring + index;
+            self.writer = self.writer.max(writer);
+            return self.writer;
         }
     }
 }
@@ -447,11 +513,11 @@ fn start_dma() {
     });
 }
 
-fn stop_dma() {
+/// Stop both ring channels. Also used by the panic path.
+pub fn stop_dma() {
     for ch in [DATA_CH, CTRL_CH] {
         // Clear EN first, so an abort does not chain or restart.
-        let ctrl = pac::DMA.ch(ch).ctrl_trig().read();
-        let mut c = ctrl;
+        let mut c = pac::DMA.ch(ch).ctrl_trig().read();
         c.set_en(false);
         pac::DMA.ch(ch).al1_ctrl().write_value(c.0);
     }

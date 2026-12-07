@@ -13,7 +13,7 @@ use embassy_rp::peripherals::USB;
 use embassy_rp::usb::{Driver, Endpoint, In, Out};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::mutex::Mutex;
-use embassy_time::Instant;
+use embassy_time::{Duration, Instant, with_timeout};
 use embassy_usb::driver::{Endpoint as _, EndpointIn as _, EndpointOut as _};
 use embassy_usb::types::StringIndex;
 use embassy_usb::{Builder, Handler, UsbDevice};
@@ -71,7 +71,7 @@ impl Info {
             serial: self.serial,
             hardware: pins::HARDWARE,
             sys_clock_hz: self.sys_hz,
-            buffer_bytes: capture::RING_BYTES,
+            buffer_bytes: capture::BUFFER_BYTES,
             max_message_len: MAX_MESSAGE_LEN as u16,
             capabilities: CAPABILITIES,
             max_raw_rate_hz: 0,
@@ -93,54 +93,81 @@ pub struct Tx {
 /// across a record's frames keeps its parts consecutive.
 pub type SharedTx = Mutex<CriticalSectionRawMutex, Tx>;
 
+/// How long one frame may take to leave the device. A configured host
+/// that stops reading would otherwise block the engine and, through the
+/// lock, the command task (hard rule 6).
+const WRITE_TIMEOUT: Duration = Duration::from_millis(250);
+
 impl Tx {
-    /// Send one message.
-    pub async fn send(&mut self, msg: &DeviceMessage<'_>) {
+    /// Send one message. Returns `false` if it was not sent whole (see
+    /// [`Tx::write`]).
+    pub async fn send(&mut self, msg: &DeviceMessage<'_>) -> bool {
         match encode_frame_in_place(self.seq, msg, &mut self.buf) {
             Ok(n) => {
                 self.seq = self.seq.wrapping_add(1);
-                self.write(n).await;
+                self.write(n).await
             }
-            Err(e) => defmt::error!("encode: {}", defmt::Debug2Format(&e)),
+            Err(e) => {
+                defmt::error!("encode: {}", defmt::Debug2Format(&e));
+                false
+            }
         }
     }
 
-    /// Send one record, split into parts if it is large.
-    pub async fn send_record(&mut self, record: &RecordRef<'_>) {
+    /// Send one record, split into parts if it is large. Returns `false`
+    /// if any frame was not sent whole; the rest of the record is then
+    /// dropped too.
+    pub async fn send_record(&mut self, record: &RecordRef<'_>) -> bool {
         let mut frames = match RecordFrames::new(record) {
             Ok(f) => f,
             Err(e) => {
                 defmt::error!("record: {}", defmt::Debug2Format(&e));
-                return;
+                return false;
             }
         };
         loop {
             match frames.next_frame(&mut self.seq, &mut self.buf) {
-                Ok(Some(n)) => self.write(n).await,
-                Ok(None) => return,
+                Ok(Some(n)) => {
+                    if !self.write(n).await {
+                        return false;
+                    }
+                }
+                Ok(None) => return true,
                 Err(e) => {
                     defmt::error!("record frame: {}", defmt::Debug2Format(&e));
-                    return;
+                    return false;
                 }
             }
         }
     }
 
     /// Send an error reply.
-    pub async fn error(&mut self, to_seq: u16, kind: ErrorKind) {
+    pub async fn error(&mut self, to_seq: u16, kind: ErrorKind) -> bool {
         self.send(&DeviceMessage::Error(ErrorReport {
             to_seq: Some(to_seq),
             kind,
         }))
-        .await;
+        .await
     }
 
-    async fn write(&mut self, n: usize) {
-        // A ZLP ends a transfer that fills whole packets, so a host read
-        // completes at the end of every frame. With no host the endpoint
-        // is disabled and the frame is dropped.
-        if self.ep.write_transfer(&self.buf[..n], true).await.is_err() {
-            defmt::debug!("capture IN endpoint disabled; frame dropped");
+    /// Write one encoded frame. A ZLP ends a transfer that fills whole
+    /// packets, so a host read completes at the end of every frame.
+    ///
+    /// Returns `false` if the frame was dropped: no host (endpoint
+    /// disabled), or not sent within [`WRITE_TIMEOUT`]. A frame cut off
+    /// part way fails the host's CRC check, and its `seq` was used, so the
+    /// host sees the loss either way.
+    async fn write(&mut self, n: usize) -> bool {
+        match with_timeout(WRITE_TIMEOUT, self.ep.write_transfer(&self.buf[..n], true)).await {
+            Ok(Ok(())) => true,
+            Ok(Err(_)) => {
+                defmt::debug!("capture IN endpoint disabled; frame dropped");
+                false
+            }
+            Err(_) => {
+                defmt::warn!("capture IN write timed out; frame dropped");
+                false
+            }
         }
     }
 }
@@ -267,7 +294,11 @@ async fn handle(seq: u16, msg: Result<HostMessage, DecodeError>, tx: &SharedTx, 
         }
     };
     match msg {
-        HostMessage::GetInfo(_) => tx.lock().await.send(&info.message(seq)).await,
+        // A reply the host does not read in time is dropped; the host
+        // times out and asks again (hard rule 6).
+        HostMessage::GetInfo(_) => {
+            tx.lock().await.send(&info.message(seq)).await;
+        }
         HostMessage::GetStatus => {
             use core::sync::atomic::Ordering::Relaxed;
             let status = Status {
@@ -317,7 +348,7 @@ async fn start(seq: u16, to: DeviceState, cmd: Command, tx: &SharedTx) {
             tx.lock()
                 .await
                 .error(seq, ErrorKind::Busy { state: current })
-                .await
+                .await;
         }
     }
 }

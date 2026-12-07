@@ -1,23 +1,38 @@
 //! The capture engine: runs `Arm` and `SelfTest` commands to completion.
+//!
+//! Every wait is bounded (hard rule 6). The capture loop wakes every
+//! [`POLL`]; each pass through the parser stops after [`DRAIN_BUDGET`], on
+//! an abort, or at the capture's deadline, so an abort or the max duration
+//! is seen within milliseconds even under traffic the USB link cannot keep
+//! up with. USB writes time out (see `usb::Tx`).
 
 use core::sync::atomic::Ordering::Relaxed;
 
 use embassy_time::{Duration, Instant, Ticker};
+use sp1der_capture::exi;
+use sp1der_capture::parser::{Out, Parser, Poll, TriggerMode};
+use sp1der_capture::pattern::{Feed, Pattern};
 use sp1der_proto::{
     Armed, CaptureMode, DeviceMessage, DeviceState, ErrorKind, FinishReason, Finished, ModeKind,
     OverflowRecord, ProtocolLimits, RecordRef, SelfTestConfig, Trigger, Triggered, host_type,
 };
 
 use crate::capture::{Capture, Loss};
-use crate::parser::{Out, Parser, Poll, TriggerMode};
 use crate::pins::CaptureInputs;
-use crate::selftest::{self, Generator, Pattern};
-use crate::state::{self, Command};
+use crate::selftest::{self, Generator};
+use crate::state::{self, ABORT, Command};
 use crate::usb::SharedTx;
-use crate::{exi, state::ABORT};
 
 /// How often the capture loop wakes to drain the ring and the events.
 const POLL: Duration = Duration::from_micros(100);
+
+/// Longest a single pass through the parser runs before the loop checks
+/// its deadlines again.
+const DRAIN_BUDGET: Duration = Duration::from_millis(5);
+
+/// After the capture stops, how long the engine keeps sending what is left
+/// in the buffers before it gives up and reports the rest as lost.
+const FINAL_DRAIN_BUDGET: Duration = Duration::from_secs(2);
 
 /// After the generator has sent everything, wait at least this long for
 /// the last windows to reach the parser before finishing a self-test.
@@ -29,7 +44,7 @@ pub struct Engine {
     pub capture: Capture,
     /// Self-test generator.
     pub generator: Generator,
-    /// Capture inputs (CLK for the self-test's clock check).
+    /// Capture inputs (CLK for the self-test's clock checks).
     pub inputs: CaptureInputs,
     /// The parser and its transaction buffers.
     pub parser: &'static mut Parser,
@@ -46,7 +61,42 @@ struct Run {
     trigger_timeout: Option<Duration>,
     max_duration: Duration,
     limits: ProtocolLimits,
-    self_test: Option<(u32, Pattern)>,
+    self_test: Option<(u32, Feed)>,
+}
+
+/// Running state of one capture.
+#[derive(Default)]
+struct Cx {
+    limits: ProtocolLimits,
+    transactions: u32,
+    bytes: u64,
+    lost: u32,
+    overflows: u32,
+    /// When the CS trigger fired, in ns since the capture started.
+    fired: Option<u64>,
+    /// The state machines are stopped: no restart on loss.
+    stopped: bool,
+}
+
+impl Cx {
+    fn limit_reached(&self) -> bool {
+        (self.limits.max_transactions != 0 && self.transactions >= self.limits.max_transactions)
+            || (self.limits.max_bytes != 0 && self.bytes >= u64::from(self.limits.max_bytes))
+    }
+
+    fn count_overflow(&mut self) {
+        self.overflows += 1;
+        state::OVERFLOWS.store(self.overflows, Relaxed);
+    }
+}
+
+/// How a drain pass ended.
+#[derive(PartialEq, Eq)]
+enum Drained {
+    /// Every word and event written so far was parsed.
+    CaughtUp,
+    /// Stopped early: budget, deadline, abort, or (when stopped) loss.
+    Early,
 }
 
 /// Run commands forever.
@@ -103,15 +153,19 @@ impl Engine {
         {
             return self.refuse(seq, ErrorKind::InvalidArgument { field }).await;
         }
-        // Hard rule 1: no line is driven unless every check passes.
+        // Hard rule 1: no line is driven unless every check passes. `run`
+        // checks CLK once more right before it enables the generator.
         if let Err(kind) = selftest::check_safe(&cfg, self.inputs.clk()).await {
             defmt::warn!("self-test refused: {}", defmt::Debug2Format(&kind));
             return self.refuse(seq, kind).await;
         }
-        // A generous bound: 64 bits plus the gap per transaction, at the
-        // requested clock, plus a second.
+        // A generous bound: 64 bits plus the gap per transaction at the
+        // requested clock, one feed interval per transaction (the FIFO
+        // holds just over one), plus a second.
         let bits = u64::from(cfg.transactions) * 96;
-        let max_duration = Duration::from_millis(1000 + bits * 1000 / u64::from(cfg.clock_hz));
+        let feed = u64::from(cfg.transactions) * POLL.as_micros() / 1000;
+        let max_duration =
+            Duration::from_millis(1000 + feed + bits * 1000 / u64::from(cfg.clock_hz));
         let run = Run {
             to_seq: seq,
             trigger: TriggerMode::Immediate,
@@ -121,7 +175,10 @@ impl Engine {
                 max_transactions: cfg.transactions,
                 ..ProtocolLimits::default()
             },
-            self_test: Some((cfg.clock_hz, Pattern::new(cfg.seed, cfg.transactions))),
+            self_test: Some((
+                cfg.clock_hz,
+                Feed::new(Pattern::new(cfg.seed, cfg.transactions)),
+            )),
         };
         self.run(run).await;
     }
@@ -135,20 +192,41 @@ impl Engine {
         self.parser
             .start(self.sys_hz, run.trigger, run.limits.max_tx_bytes);
         let started = self.capture.start();
+        if let Some((clock_hz, _)) = run.self_test {
+            // From here to `enable` there is no await: the last abort and
+            // clock checks are current when the outputs turn on.
+            if ABORT.signaled() {
+                // Aborted during the clock watch: never enable. The loop
+                // below finishes with reason Aborted.
+            } else if let Err(kind) = selftest::recheck_quiet(self.inputs.clk()) {
+                self.capture.stop();
+                defmt::warn!("self-test refused: {}", defmt::Debug2Format(&kind));
+                return self.refuse(run.to_seq, kind).await;
+            } else {
+                self.generator.enable(clock_hz);
+            }
+        }
         let start_ns = state::device_time_ns(started);
-        self.tx
-            .lock()
-            .await
-            .send(&DeviceMessage::Armed(Armed {
+        let mut cx = Cx {
+            limits: run.limits,
+            ..Cx::default()
+        };
+        self.send_msg(
+            &mut cx,
+            &DeviceMessage::Armed(Armed {
                 to_seq: run.to_seq,
                 mode: ModeKind::Protocol,
                 device_time_ns: start_ns,
-            }))
-            .await;
+            }),
+        )
+        .await;
         let mut triggered_at = None;
         if run.trigger == TriggerMode::Immediate {
             triggered_at = Some(started);
-            self.send_triggered(start_ns).await;
+            let msg = DeviceMessage::Triggered(Triggered {
+                device_time_ns: start_ns,
+            });
+            self.send_msg(&mut cx, &msg).await;
         }
         state::set(if run.self_test.is_some() {
             DeviceState::SELF_TEST
@@ -157,11 +235,7 @@ impl Engine {
         } else {
             DeviceState::ARMED
         });
-        if let Some((clock_hz, _)) = run.self_test {
-            self.generator.enable(clock_hz);
-        }
 
-        let mut totals = Totals::default();
         let mut generator_done_at = None;
         // Long enough for the last windows to reach the parser: a fixed
         // margin plus 128 bit times at the generator clock.
@@ -178,24 +252,26 @@ impl Engine {
                 break FinishReason::ABORTED;
             }
             let now = Instant::now();
-            match triggered_at {
-                None if run.trigger_timeout.is_some_and(|t| now - started >= t) => {
-                    break FinishReason::TRIGGER_TIMEOUT;
-                }
+            let deadline = match triggered_at {
+                None => match run.trigger_timeout {
+                    Some(t) if now - started >= t => break FinishReason::TRIGGER_TIMEOUT,
+                    Some(t) => started + t,
+                    None => now + DRAIN_BUDGET,
+                },
                 Some(t) if now - t >= run.max_duration => break FinishReason::DURATION,
-                _ => {}
-            }
-            if let Some((_, pattern)) = &mut run.self_test {
-                while let Some(word) = pattern.peek() {
+                Some(t) => t + run.max_duration,
+            };
+            if let Some((_, feed)) = &mut run.self_test {
+                while let Some(word) = feed.peek() {
                     if !self.generator.try_push(word) {
                         break;
                     }
-                    pattern.advance();
+                    feed.advance();
                 }
                 // Done once the generator has sat stalled on an empty FIFO
                 // for the settle time. The stall flag is sticky until read,
                 // so one stale reading cannot end the test early.
-                if pattern.peek().is_none() && self.generator.idle() {
+                if feed.peek().is_none() && self.generator.idle() {
                     let done = *generator_done_at.get_or_insert(now);
                     if now - done >= settle {
                         break FinishReason::SELF_TEST_DONE;
@@ -205,13 +281,14 @@ impl Engine {
                 }
             }
 
-            if let Some(t) = self.drain(&mut totals, &run.limits).await
+            self.drain(&mut cx, deadline.min(now + DRAIN_BUDGET)).await;
+            if let Some(t) = cx.fired.take()
                 && triggered_at.is_none()
             {
                 triggered_at = Some(started + Duration::from_micros(t / 1000));
                 state::set(DeviceState::CAPTURING);
             }
-            if totals.limit_reached(&run.limits) {
+            if cx.limit_reached() {
                 // A self-test ends when every generated transaction arrived.
                 break if run.self_test.is_some() {
                     FinishReason::SELF_TEST_DONE
@@ -226,158 +303,174 @@ impl Engine {
             self.generator.disable();
         }
         self.capture.stop();
-        self.drain(&mut totals, &run.limits).await;
-        self.parser.finish();
-        self.drain(&mut totals, &run.limits).await;
-        let c = self.parser.counters;
-        defmt::info!("capture finished: {}", defmt::Debug2Format(&c));
-        self.tx
-            .lock()
-            .await
-            .send(&DeviceMessage::Finished(Finished {
-                reason,
-                transactions: totals.transactions,
-                bytes: totals.bytes,
-                lost: totals.lost,
-                overflows: totals.overflows,
-            }))
-            .await;
-    }
-
-    async fn send_triggered(&mut self, device_time_ns: u64) {
-        self.tx
-            .lock()
-            .await
-            .send(&DeviceMessage::Triggered(Triggered { device_time_ns }))
-            .await;
-    }
-
-    /// Drain events and sampler words through the parser and send what it
-    /// produces. Returns the trigger time (ns since the state machines
-    /// started) if the CS trigger fired.
-    async fn drain(&mut self, totals: &mut Totals, limits: &ProtocolLimits) -> Option<u64> {
-        let mut fired = None;
-        for pass in 0..2 {
-            if let Some(loss) = self.capture.drain_events(self.parser) {
-                self.overflow(totals, loss).await;
-            }
-            loop {
-                match self.parser.poll() {
-                    Poll::NeedWord => match self.capture.next_word() {
-                        Some(word) => {
-                            // Read events after the word: every marker in
-                            // it had its assert event pushed earlier, and
-                            // the event interrupt preempts this task, so
-                            // the parser now has that event and every
-                            // event before it.
-                            if let Some(loss) = self.capture.drain_events(self.parser) {
-                                self.overflow(totals, loss).await;
-                            }
-                            self.parser.feed(word);
-                        }
-                        None => break,
-                    },
-                    Poll::NeedEvent => {
-                        if let Some(loss) = self.capture.drain_events(self.parser) {
-                            self.overflow(totals, loss).await;
-                        }
-                        if !self.parser.has_events() {
-                            break;
-                        }
-                    }
-                    Poll::Out(out) => {
-                        if let Some(t) = self.send(out, totals, limits).await {
-                            fired = Some(t);
-                        }
-                    }
-                }
-            }
-            if let Some(loss) = self.capture.check_loss() {
-                self.overflow(totals, loss).await;
-            }
-            // A window whose deassert is the last event: flush the sampler
-            // so its last samples arrive, and close it.
-            if pass == 0 && self.parser.window_ending() {
-                self.capture.flush_sampler();
-                continue;
-            }
-            if pass == 1 && self.parser.window_ending() {
-                self.parser.close_window();
-                while let Poll::Out(out) = self.parser.poll() {
-                    if let Some(t) = self.send(out, totals, limits).await {
-                        fired = Some(t);
-                    }
-                }
-            }
-            break;
+        cx.stopped = true;
+        let end = Instant::now() + FINAL_DRAIN_BUDGET;
+        if self.drain(&mut cx, end).await != Drained::CaughtUp {
+            self.report_loss(&mut cx, Loss::Unread).await;
         }
-        fired
+        self.parser.finish();
+        self.drain(&mut cx, Instant::now() + DRAIN_BUDGET).await;
+        let c = self.parser.counters;
+        defmt::info!("capture finished: {}", c);
+        let finished = DeviceMessage::Finished(Finished {
+            reason,
+            transactions: cx.transactions,
+            bytes: cx.bytes,
+            lost: cx.lost,
+            overflows: cx.overflows,
+        });
+        self.send_msg(&mut cx, &finished).await;
     }
 
-    async fn send(
-        &mut self,
-        out: Out,
-        totals: &mut Totals,
-        limits: &ProtocolLimits,
-    ) -> Option<u64> {
+    /// Run events and sampler words through the parser and send what it
+    /// produces, until caught up, `end`, an abort, or (once stopped) data
+    /// loss. Then close a window whose deassert is the last event.
+    async fn drain(&mut self, cx: &mut Cx, end: Instant) -> Drained {
+        let mut steps = 0u32;
+        loop {
+            // Checking the clock costs a timer read; every 64 steps is
+            // well under a millisecond apart.
+            steps = steps.wrapping_add(1);
+            if steps.is_multiple_of(64) && (ABORT.signaled() || Instant::now() >= end) {
+                return Drained::Early;
+            }
+            match self.parser.poll() {
+                Poll::NeedWord => match self.capture.next_word() {
+                    Ok(Some((word, read_ns))) => self.parser.feed(word, read_ns),
+                    Ok(None) => break,
+                    Err(loss) => {
+                        if !self.stream_loss(cx, loss).await {
+                            return Drained::Early;
+                        }
+                    }
+                },
+                Poll::NeedEvent => self.capture.pull_events(self.parser),
+                Poll::Desync(d) => {
+                    defmt::warn!("capture desync: {}", d);
+                    if !self.stream_loss(cx, Loss::Desync).await {
+                        return Drained::Early;
+                    }
+                }
+                Poll::Out(out) => self.send(cx, out).await,
+            }
+        }
+        if let Some(loss) = self.capture.check_loss() {
+            self.stream_loss(cx, loss).await;
+            return Drained::Early;
+        }
+        // A window whose deassert is the last event: flush the sampler so
+        // its last samples reach the ring, parse them, and close it if no
+        // newer event arrived meanwhile.
+        if !self.window_ending() {
+            return Drained::CaughtUp;
+        }
+        self.capture.flush_sampler();
+        loop {
+            match self.parser.poll() {
+                Poll::NeedWord => match self.capture.next_word() {
+                    Ok(Some((word, read_ns))) => self.parser.feed(word, read_ns),
+                    Ok(None) => break,
+                    Err(loss) => {
+                        self.stream_loss(cx, loss).await;
+                        return Drained::Early;
+                    }
+                },
+                Poll::NeedEvent => self.capture.pull_events(self.parser),
+                Poll::Desync(_) => {
+                    self.stream_loss(cx, Loss::Desync).await;
+                    return Drained::Early;
+                }
+                Poll::Out(out) => self.send(cx, out).await,
+            }
+        }
+        if self.window_ending() {
+            self.parser.close_window();
+            while let Poll::Out(out) = self.parser.poll() {
+                self.send(cx, out).await;
+            }
+        }
+        Drained::CaughtUp
+    }
+
+    /// Whether the open window's deassert is the newest event anywhere.
+    fn window_ending(&mut self) -> bool {
+        self.capture.pull_events(self.parser);
+        !self.capture.events_waiting() && self.parser.window_ending()
+    }
+
+    async fn send(&mut self, cx: &mut Cx, out: Out) {
         match out {
             Out::Triggered(t) => {
                 let at = state::device_time_ns(self.capture.started()) + t;
-                self.send_triggered(at).await;
-                return Some(t);
+                let msg = DeviceMessage::Triggered(Triggered { device_time_ns: at });
+                self.send_msg(cx, &msg).await;
+                cx.fired = Some(t);
             }
             Out::Edge(edge) => {
-                self.tx
-                    .lock()
-                    .await
-                    .send_record(&RecordRef::Edge(edge))
-                    .await;
+                self.send_record(cx, &RecordRef::Edge(edge)).await;
             }
             Out::Transaction(header) => {
                 // Past a limit, further transactions are not recorded.
-                if totals.limit_reached(limits) {
-                    return None;
+                if cx.limit_reached() {
+                    return;
                 }
-                let record = self.parser.transaction(header);
-                self.tx.lock().await.send_record(&record).await;
-                totals.transactions += 1;
-                totals.bytes += u64::from(header.out_len) + u64::from(header.in_len);
-                state::TRANSACTIONS.store(totals.transactions, Relaxed);
+                let tx = self.tx;
+                let ok = tx
+                    .lock()
+                    .await
+                    .send_record(&self.parser.transaction(header))
+                    .await;
+                if !ok {
+                    cx.count_overflow();
+                }
+                cx.transactions += 1;
+                cx.bytes += u64::from(header.out_len) + u64::from(header.in_len);
+                state::TRANSACTIONS.store(cx.transactions, Relaxed);
             }
         }
-        None
     }
 
-    async fn overflow(&mut self, totals: &mut Totals, loss: Loss) {
+    /// Send a message; a frame the host did not take counts as an overflow.
+    async fn send_msg(&mut self, cx: &mut Cx, msg: &DeviceMessage<'_>) {
+        if !self.tx.lock().await.send(msg).await {
+            cx.count_overflow();
+        }
+    }
+
+    async fn send_record(&mut self, cx: &mut Cx, record: &RecordRef<'_>) {
+        if !self.tx.lock().await.send_record(record).await {
+            cx.count_overflow();
+        }
+    }
+
+    /// Data lost from the sampler or event streams. While capturing,
+    /// restart both streams together and report it. Returns whether the
+    /// caller may keep draining (not once the capture has stopped).
+    async fn stream_loss(&mut self, cx: &mut Cx, loss: Loss) -> bool {
+        if cx.stopped {
+            self.report_loss(cx, loss).await;
+            return false;
+        }
+        let base_ns = self.capture.restart();
+        self.parser.resync(base_ns);
+        self.report_loss(cx, loss).await;
+        true
+    }
+
+    /// Send an overflow record for `loss`, unless it happened before the
+    /// trigger (then nothing recordable was lost).
+    async fn report_loss(&mut self, cx: &mut Cx, loss: Loss) {
         defmt::warn!("capture data lost: {}", loss);
-        self.parser.resync();
         let since_start = self.capture.since_start_ns(Instant::now());
         let Some(timestamp_ns) = self.parser.capture_time_ns(since_start) else {
-            // Before the trigger nothing is recorded, so nothing was lost.
             return;
         };
-        totals.overflows += 1;
-        state::OVERFLOWS.store(totals.overflows, Relaxed);
+        cx.count_overflow();
         let record = RecordRef::Overflow(OverflowRecord {
             timestamp_ns,
             // How many transactions were lost is not known.
             lost: 0,
         });
-        self.tx.lock().await.send_record(&record).await;
-    }
-}
-
-#[derive(Default)]
-struct Totals {
-    transactions: u32,
-    bytes: u64,
-    lost: u32,
-    overflows: u32,
-}
-
-impl Totals {
-    fn limit_reached(&self, limits: &ProtocolLimits) -> bool {
-        (limits.max_transactions != 0 && self.transactions >= limits.max_transactions)
-            || (limits.max_bytes != 0 && self.bytes >= u64::from(limits.max_bytes))
+        self.send_record(cx, &record).await;
     }
 }
