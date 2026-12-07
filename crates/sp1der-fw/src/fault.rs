@@ -7,10 +7,12 @@
 //! register writes. Then the panic is logged over defmt and the core halts
 //! in `HardFault`, where probe-rs reports it.
 //!
-//! Limit: a stack overflow faults through the stack limit (MSPLIM), and the
-//! fault handler then has almost no stack. If entering it fails, the core
-//! locks up before this cleanup runs. M1 should check whether the RP2350's
-//! watchdog or lockup reset can cover that case.
+//! Limit: this cleanup does not run after a stack overflow. The overflow
+//! faults through the stack limit (MSPLIM); the `HardFault` handler's
+//! prologue (`push {r7, lr}`) then faults again on the same limit, and the
+//! core locks up with PIO1 and its outputs as they were. Tracked in #19;
+//! M1 should check whether the RP2350's watchdog or lockup
+//! reset can cover it.
 
 use core::panic::PanicInfo;
 

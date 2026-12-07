@@ -1,10 +1,14 @@
 //! The capture engine: runs `Arm` and `SelfTest` commands to completion.
 //!
-//! Every wait is bounded (hard rule 6). The capture loop wakes every
-//! [`POLL`]; each pass through the parser stops after [`DRAIN_BUDGET`], on
-//! an abort, or at the capture's deadline, so an abort or the max duration
-//! is seen within milliseconds even under traffic the USB link cannot keep
-//! up with. USB writes time out (see `usb::Tx`).
+//! Every wait is finite (hard rule 6), but some are long. The capture loop
+//! wakes every [`POLL`]. A pass through the parser checks for an abort, the
+//! capture's deadline and [`DRAIN_BUDGET`] only every 64 parser steps, and
+//! the sends inside a pass are not counted against the budget: each frame
+//! may take up to the USB write timeout (250 ms, see `usb::Tx`). With a
+//! host that stops reading, one pass can therefore last seconds (up to
+//! about 64 x 250 ms, more with multi-frame records), and an `Abort` waits
+//! for it, because its `Ack` needs the sender lock. The final drain is
+//! bounded the same way, not by [`FINAL_DRAIN_BUDGET`] alone.
 
 use core::sync::atomic::Ordering::Relaxed;
 
@@ -26,12 +30,13 @@ use crate::usb::SharedTx;
 /// How often the capture loop wakes to drain the ring and the events.
 const POLL: Duration = Duration::from_micros(100);
 
-/// Longest a single pass through the parser runs before the loop checks
-/// its deadlines again.
+/// Time budget of a pass through the parser, checked every 64 parser
+/// steps. Time spent sending is not bounded by it (see the module docs).
 const DRAIN_BUDGET: Duration = Duration::from_millis(5);
 
-/// After the capture stops, how long the engine keeps sending what is left
-/// in the buffers before it gives up and reports the rest as lost.
+/// After the capture stops, the budget for sending what is left in the
+/// buffers before the rest is reported as lost. Checked like
+/// [`DRAIN_BUDGET`], so slow sends can overrun it.
 const FINAL_DRAIN_BUDGET: Duration = Duration::from_secs(2);
 
 /// After the generator has sent everything, wait at least this long for

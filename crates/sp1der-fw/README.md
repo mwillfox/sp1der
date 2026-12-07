@@ -64,7 +64,7 @@ Two state machines watch the inputs; neither drives a pin. Their programs are in
 - an assert event later than the word that holds its marker;
 - a marker whose second held sample has CS deasserted.
 
-The engine then restarts both streams together and sends an overflow record, so a slip is never silent and never lasts.
+The engine then restarts both streams together and sends an overflow record. The checks catch most slips, not all: see the known limits.
 
 Polarity assumptions (CS active low, sampling on the rising edge, MSB first) are not `verified` in [exi-facts.md](../../docs/exi-facts.md). They live in [`sp1der_capture::exi`](../sp1der-capture/src/exi.rs) and are applied through pad input and output inversion and the byte assembler's bit order, so the PIO programs themselves never depend on them (hard rule 4).
 
@@ -72,7 +72,13 @@ Known limits of the draft, for M1 and M4:
 
 - A sample taken after CLK has already fallen reads as padding and is lost; the parser counts such nibbles where it can. Above about 30 MHz the sampler cannot keep up at 150 MHz.
 - A window whose first clock edge comes within about 4 system clocks of its CS assert gets its marker one sample late, and its first bit lands in the previous window.
-- A window with a single clock edge cannot be marked; the parser reports a desync.
+- A window with a single clock edge cannot be marked correctly. If another window follows with no CS-deasserted clock edge between them, the first comes out empty and its bit is prepended to the next window, with no desync reported. The same can happen when a deassert lands within about 3 system clocks of a window's second edge.
+- Windows with no clock edges are consumed only at a later marker. A long run of them can fill the event queue, and empty windows after the last marker are not emitted.
+- An event-queue overflow or a FIFO stall is detected only when a drain pass catches up, so some records can go out mis-timed before the overflow record.
+- A frame that times out part-way merges on the wire with the next frame. The host loses both, but the device counts one overflow; the host still sees the `seq` gap.
+- A loss during the final drain can produce duplicate overflow records (`Unread`, then another on the next `next_word`).
+
+These are tracked in [#19](https://github.com/mwillfox/sp1der/issues/19).
 - Clock edges with CS deasserted (other devices on the shared lines) are counted and dropped; transactions framed by clock gaps are not produced yet.
 - The clock frequency field of transaction records is 0 (unknown).
 
@@ -85,9 +91,10 @@ Known limits of the draft, for M1 and M4:
 
 ### Bounded waits (hard rule 6)
 
-- The capture loop wakes every 100 µs. Each pass through the parser stops after 5 ms, on an abort, or at the capture's deadline (trigger timeout or max duration). Traffic faster than USB can carry ends in overflow records, never in a loop that cannot be stopped.
+- The capture loop wakes every 100 µs. A pass through the parser checks for an abort, the capture's deadline and a 5 ms budget only every 64 parser steps, and the sends inside a pass are not counted against the budget.
 - Every USB frame write times out after 250 ms. A frame that times out is dropped and counted as an overflow in `Finished`. Its `seq` was used, so the host sees a gap.
-- After the capture stops, the engine sends what is left for at most 2 s, then reports the rest as lost.
+- So every wait is finite (hard rule 6), but with a host that stops reading, one pass can last seconds: up to about 64 × 250 ms, more with multi-frame records. A host `Abort` waits for the pass, because its `Ack` needs the sender lock.
+- After the capture stops, the engine sends what is left with a 2 s budget, checked the same way, then reports the rest as lost.
 
 ### Self-test (PIO1)
 
@@ -97,7 +104,7 @@ Known limits of the draft, for M1 and M4:
 - **Generator pins at rest.** The GPIOs are high impedance before and after the test. While high impedance, CLK is pulled to its idle level and CS to deasserted. With the jumpers fitted, the capture inputs then stay quiet during the clock check instead of floating.
 - **Traffic** ([`sp1der_capture::pattern`](../sp1der-capture/src/pattern.rs)). Transactions of 1 to 8 bytes with random DO and DI bytes, from a xorshift32 seeded by the command. Provisional, and shared, so the host can reproduce it.
 - **Run.** The self-test arms a protocol capture with an immediate trigger, feeds the generator's 8-word TX FIFO every 100 µs, and finishes with `SelfTestDone` once every transaction has arrived.
-- **Panics and faults** ([`src/fault.rs`](src/fault.rs)). They first stop PIO1, force the generator GPIOs' output enable off, and stop the ring DMA, then log and halt. If a stack overflow faults with no stack left for the handler, the core can lock up before that cleanup; M1 should check whether the watchdog or lockup reset covers it.
+- **Panics and faults** ([`src/fault.rs`](src/fault.rs)). They first stop PIO1, force the generator GPIOs' output enable off, and stop the ring DMA, then log and halt. This cleanup does not run after a stack overflow: the overflow faults through MSPLIM, the `HardFault` handler's prologue (`push {r7, lr}`) faults again, and the core locks up with the generator outputs as they were. This is tracked in [#19](https://github.com/mwillfox/sp1der/issues/19); M1 should check whether the watchdog or lockup reset covers it.
 
 ### USB
 

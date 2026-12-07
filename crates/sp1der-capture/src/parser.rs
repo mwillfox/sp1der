@@ -23,15 +23,21 @@
 //! and returns [`Poll::Desync`] when one cannot be right: a marker with no
 //! assert event before it, an assert event later than the word holding its
 //! marker, or a marker whose second held sample has CS deasserted. The
-//! caller then restarts both streams together and reports an overflow, so a
-//! slip is never silent and never lasts.
+//! caller then restarts both streams together and reports an overflow.
+//! These checks catch most slips, not all (see the limits below).
 //!
 //! Known limits, to settle in M1 and M4:
 //! - A window whose first clock edge comes within about 4 system clocks
 //!   (27 ns at 150 MHz) of its assert edge gets its marker one sample late,
 //!   and its first bit is put in the previous window.
-//! - A window with a single clock edge cannot be marked; the parser
-//!   reports a desync.
+//! - A window with a single clock edge cannot be marked correctly. If
+//!   another window follows with no CS-deasserted clock edge between them,
+//!   the first window comes out empty and its bit is prepended to the next
+//!   window, with no desync reported. The same can happen when a deassert
+//!   lands within about 3 system clocks of a window's second edge.
+//! - Windows with no clock edges are consumed only at a later marker, so a
+//!   long run of them can fill the event queue, and empty windows after the
+//!   last marker are not emitted.
 //! - Clock edges with CS deasserted (other devices on the shared lines) are
 //!   counted and dropped; transactions framed by clock gaps
 //!   (`ChipSelect::NONE`) are not produced yet.
