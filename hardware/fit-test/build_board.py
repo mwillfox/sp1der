@@ -98,7 +98,7 @@ ds.m_ViasMinAnnularWidth = mm(0.15)
 ds.m_ViasMinSize = mm(0.5)
 ds.m_MinThroughDrill = mm(0.3)
 ds.m_CopperEdgeClearance = mm(0.2)
-ds.m_HoleClearance = mm(0.25)
+ds.m_HoleClearance = mm(0.3)
 ds.m_HoleToHoleMin = mm(0.5)
 ds.m_SilkClearance = mm(0.15)
 ds.m_SolderMaskToCopperClearance = mm(0.05)
@@ -421,7 +421,7 @@ def silk(text, x, y, layer=FS, size=1.0, bold=False, rot=0, width=None):
 LX = (LEFT + hdr_x('1') - 1.0) / 2
 for layer, face in [(FS, 'FACES OUTSIDE'), (BS, 'FACES GBP PORT')]:
     silk('SP1der fit-test r1', LX, TOP + 1.2, layer, 1.0, width=0.9)
-    silk(face, LX, TOP + 3.1, layer, 1.2, bold=True)
+    silk(face, LX + (0.3 if layer == BS else 0.0), TOP + 3.1, layer, 1.2, bold=True)
     silk('J2 1:CS 3:DI 5:DO', LX, TOP + 5.0, layer, 1.0, width=0.9)
     silk('7:CLK 9:INT 11:EXT', LX, TOP + 6.5, layer, 1.0, width=0.9)
     silk('J2 even pins: GND', LX, TOP + 8.0, layer, 1.0, width=0.9)
@@ -465,7 +465,7 @@ pcbnew.ZONE_FILLER(board).Fill(board.Zones())
 pcbnew.SaveBoard(BOARD, board)
 
 # The SWIG API can't edit the physical stackup, so write it into the saved file:
-# 1.2 mm FR4, 1 oz (35 um) copper, ENIG, bevelled edge connector, no edge plating.
+# 1.2 mm FR4, 1 oz (35 um) copper, ENIG, an edge connector (not fab-bevelled: too small; see fab-notes.md), no edge plating.
 STACKUP = """(stackup
 \t\t\t(layer "F.SilkS" (type "Top Silk Screen"))
 \t\t\t(layer "F.Paste" (type "Top Solder Paste"))
@@ -478,7 +478,7 @@ STACKUP = """(stackup
 \t\t\t(layer "B.SilkS" (type "Bottom Silk Screen"))
 \t\t\t(copper_finish "ENIG")
 \t\t\t(dielectric_constraints no)
-\t\t\t(edge_connector bevelled)
+\t\t\t(edge_connector yes)
 \t\t)"""
 text = open(BOARD).read()
 text = re.sub(r'\(stackup.*?\n\t\t\)', '', text, flags=re.S)
