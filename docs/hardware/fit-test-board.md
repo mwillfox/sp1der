@@ -13,7 +13,7 @@ This guide explains what is on the board and why. It assumes you know software w
 
 ![3D view, no parts fitted](img/fit-test-3d.png)
 
-The renders show the bare board: KiCad's 3D part models aren't installed on the machine that made them.
+The renders show the bare board, without parts: rendering the parts needs KiCad's separate 3D model package.
 
 ## At a glance
 
@@ -66,7 +66,7 @@ The walls taper because the console shell is injection-moulded. A mould wall tha
 
 Draft means a bay has no single width. Anything inserted has to pass the narrowest section it reaches, which is usually the deepest. So design to the smallest measured value, minus a clearance for fab tolerance (a routed outline is typically ±0.2 mm) and for slop.
 
-For this board, the neck limits only what passes through it. For the full board's flat section it matters directly: a Pico 2 is 21 mm wide, which leaves about 2.6 mm per side in a 26.3 mm neck before clearance. The board doesn't reach the neck, and with the header on the top edge, the jumper wires leave through the open underside, not through the neck. The neck matters more for the full SP1der board, whose USB connector is planned for the jack position ([architecture](../architecture.md#hardware-the-sp1der-dev-board)).
+For this board, the neck limits only what passes through it. For the full board's flat section it matters directly: a Pico 2 is 21 mm wide, which leaves about 2.6 mm per side in a 26.3 mm neck before clearance. The board shouldn't reach the neck (likely, but unverified: the connector's position along the bay isn't measured yet), and with the header on the top edge, the jumper wires leave through the open underside, not through the neck. The neck matters more for the full SP1der board, whose USB connector is planned for the jack position ([architecture](../architecture.md#hardware-the-sp1der-dev-board)).
 
 ### Other things in the bay
 
@@ -107,7 +107,7 @@ A board edge straight off the router is square and sharp. Pushed into a connecto
 
 The bevel removes material, so the fingers must stop short of the edge or the grinder would cut into them. That is the **setback**: here the fingers end 0.6 mm from the tip, as on the other SP1 boards. For the same reason, nothing else on the tongue may be copper, so the ground pour stops 1 mm above the tongue.
 
-Fabs only bevel boards above a minimum size. This board is too small for any fab we checked: the [fab notes](../../hardware/fit-test/fab-notes.md#gold-fingers-and-bevelling-constraints-found) have the numbers and the workaround, a hand chamfer with fine sandpaper before first insertion.
+Fabs only bevel boards above a minimum size. This board is too small for any fab we checked: the [fab notes](../../hardware/fit-test/fab-notes.md#gold-fingers-and-bevelling-constraints-found) have the numbers and the workaround: a light edge break by hand with fine wet sandpaper (about 0.15 to 0.2 mm per face) before first insertion. The published SP1 boards are just as small, and their READMEs ask only for 1.2 mm ENIG.
 
 ### Side relief
 
@@ -130,12 +130,14 @@ Turning the board round swaps the faces and mirrors the row, so board finger *m*
 | --- | --- | --- |
 | 1 (EXTIN) | 12 (GND) | EXTIN net grounded. Harmless. |
 | 2, 11, 12 (GND) | 11 (GND), 2 (GND), 1 (EXTIN) | Console EXTIN grounded, as other SP1 boards do anyway. |
-| 3, 4, 6, 9, 10 (signals) | 10 CS, 9 DI, 7 3.3 V, 4 CLK, 3 INT | Wrong signals on J2. DO's header pin sees 3.3 V. |
+| 3, 4, 6, 9, 10 (signals) | 10 CS, 9 DI, 7 3.3 V, 4 CLK, 3 INT | Wrong signals on J2. J2-5 (DO) carries the console's 3.3 V through R2. With a Pico wired up, that back-powers an unpowered Pico through its GPIO's protection diode, at up to about 27 mA (see [Power](#power-why-12-v-and-33-v-stay-off-the-header)). |
 | 5 (TP1) | 8 (3.3 V) | TP1 reads 3.3 V. |
 | 7 (TP2) | 6 (DO) | TP2 shows DO. |
 | 8 (TP4) | 5 (12 V) | **TP4 reads 12 V.** |
 
-Most SP1 boards tie pins 7 and 8 together, because both are 3.3 V. Reversed, that joins console pin 5 (12 V) to pin 6 (DO), driving 12 V into the console's EXI data line. This board keeps pins 7 and 8 on separate test points (TP2 and TP4), so nothing on it joins two console pins except the grounds. Inserted the wrong way, the bare board is harmless, and 12 V still never reaches J2. TP4 reading 12 V is the tell-tale.
+Most SP1 boards tie pins 7 and 8 together, because both are 3.3 V. Reversed, that joins console pin 5 (12 V) to pin 6 (DO), driving 12 V into the console's EXI data line. This board keeps pins 7 and 8 on separate test points (TP2 and TP4), so nothing on it joins two console pins except the grounds. Inserted the wrong way, the bare board is harmless, and 12 V still never reaches J2. TP4 reading 12 V is the tell-tale. With a Pico attached it is not harmless (the J2-5 row above), which is why bring-up checks TP1 on every insertion before the Pico is connected.
+
+The shoulders are asymmetric (2.75 mm and 14.25 mm). If the connector turns out to sit near one end wall, the long shoulder may make a reversed insertion physically impossible: a key by accident. The fit test records whether it does.
 
 ## Signal integrity: why the series resistors
 
@@ -174,7 +176,7 @@ The cost is a slower edge at the Pico end. 100 Ω with about 12 pF is an RC low-
 
 Every signal is half of a loop. The current that leaves on CLK has to come back to the console through ground. At high frequencies, the return current takes the path of least inductance, which is the one closest to the outgoing wire. If the nearest ground wire is far away, the loop is large. A large loop has three problems:
 
-- **Inductance.** A loose 15 cm wire pair a centimetre apart has something like 100 to 150 nH of loop inductance (a rough estimate). The voltage across it is V = L · di/dt. A 10 mA edge in 2 ns gives di/dt = 5 mA/ns, so 100 nH × 5 mA/ns = 0.5 V. That is half a volt of "ground" bounce on a 3.3 V signal.
+- **Inductance.** For two parallel round wires, loop inductance is about (µ<sub>0</sub>/π) · *l* · ln(*d*/*r*). For a 15 cm pair 1 cm apart with 0.3 mm conductor radius, that's 0.4 µH/m × 0.15 m × ln(33) ≈ 200 nH. The voltage across it is V = L · di/dt. A 10 mA edge in 2 ns gives di/dt = 5 mA/ns, so 200 nH × 5 mA/ns = 1 V. That is a volt of "ground" bounce on a 3.3 V signal.
 - **Crosstalk.** Loops that overlap couple magnetically. If six signals share one ground return, every edge on one shows up on the others.
 - **Emission and pickup.** A large loop is an antenna, both ways.
 
@@ -182,7 +184,7 @@ The fix is to keep each signal's return right beside it. J2 is a 2×6 header wit
 
 A single-row header could do the same with 12 pins in the order S G S G…, but it would be twice as wide (30.5 mm) and leave no room for the legend and test points.
 
-On the board itself, the back layer is a nearly continuous ground plane under every signal trace. The front-layer pour is broken up by the signal traces between the fingers and the header, so the back plane does the work, stitched to the front pour and the ground fingers with vias. The ground fingers (pins 2, 11 and 12) join the pour within a millimetre of the tongue.
+On the board itself, the back layer is a continuous ground plane under the signal traces from the resistors to the header, stitched to the front pour and the ground fingers with vias. The front-layer pour is broken up by the signal traces, so the back plane does that work. Between the fingers and the resistors there is no continuous plane: the pour stops 1 mm above the tongue, and the back-layer 12 V and 3.3 V runs cross under the fan-out. That stretch is about 3.6 mm long, short enough not to matter at these edge rates. The ground fingers (pins 2, 11 and 12) join the pour within a millimetre of the tongue.
 
 ## Power: why 12 V and 3.3 V stay off the header
 
@@ -205,11 +207,13 @@ Back-powering can also happen through the signal pins themselves. The resistors 
 
 JP1 ties EXTIN (SP1 pin 1) to ground. Other SP1 boards do that permanently. SP1ETH and SD2SP1 wire pin 1 to GND, and the SP1-Breakout README says to ground it so the console knows a device is present ([exi-facts](../exi-facts.md#sp1-connector-pinout)). What EXTIN actually does is unknown. So JP1 ships open, and you measure before you bridge it:
 
-1. With JP1 open and the console on, measure EXTIN at J2 pin 11 against GND, and record the reading. About 3.3 V suggests the console pulls it up and reads it: likely an input, and safe to ground.
-2. If it reads near 0 V or something unexpected, don't bridge JP1. Something may be driving it, and a solder bridge would short that driver to ground.
+1. With JP1 open and the console on, measure EXTIN at J2 pin 11 against GND, and record the reading. Near 0 V is harmless to bridge: there's nothing to short. About 3.3 V on its own can't tell a pull-up (an input, safe to ground) from a driven output (unsafe), so do step 2.
+2. **Load test.** Still measuring, connect 10 kΩ from J2-11 to GND, then 1 kΩ. If the voltage collapses (a pull-up of tens of kΩ drops to a fraction of a volt under 1 kΩ), EXTIN is pulled up, and grounding it is safe. If it stays near 3.3 V under 1 kΩ, something is driving it: don't bridge JP1, and record the result.
 3. Bridge JP1, and compare the console's behaviour. Does Swiss or the IPL do anything differently? Does any status bit change? M2 records the result in exi-facts.
 
-**Test points** TP1 to TP4 are plated holes, not bare pads. A meter probe can reach them from either face, and you can solder a short wire with a loop to each before inserting the board, then clip onto the loop while the board is deep in the bay. Each test point's label says what it should read. TP2 and TP4 are separate on purpose (see [What a reversed insertion does](#what-a-reversed-insertion-does)).
+A reversed board grounds EXTIN anyway (board finger 12 meets console pin 1), so a wrong insertion in bring-up step 3 may ground it before it has been measured. That risk is accepted: SP1ETH and SD2SP1 ground it permanently.
+
+**Test points** TP1 to TP4 are plated holes, not bare pads. They sit on the shoulders beside the tongue, so in the console they end up down at the bay floor, out of reach of a probe. Before inserting the board, solder a short insulated wire with a loop at its end into each one, and clip the meter onto the loops. Keep the loops apart, and make sure no bare metal can touch the spring clips. Each test point's label says what it should read. TP2 and TP4 are separate on purpose (see [What a reversed insertion does](#what-a-reversed-insertion-does)).
 
 ## The KiCad flow, for a software engineer
 
@@ -228,17 +232,17 @@ JP1 ties EXTIN (SP1 pin 1) to ground. Other SP1 boards do that permanently. SP1E
 
 Like build outputs, the Gerbers aren't committed: [`export.sh`](../../hardware/fit-test/export.sh) regenerates them, and refuses to if ERC or DRC finds anything.
 
-What a fab does with them: a CAM engineer loads the Gerbers and drill files and runs their own DFM checks (design for manufacturing: the fab's version of DRC). They then panelise your board with others. The copper layers are printed onto photoresist and etched. The holes are drilled and plated through. Solder mask, then silkscreen, then the surface finish (here ENIG) go on. Finally the outline and slots are routed out with a milling bit, and the boards are usually electrically tested against the netlist.
+What a fab does with them: a CAM engineer loads the Gerbers and drill files and runs their own DFM checks (design for manufacturing: the fab's version of DRC). They then panelise your board with others. The holes are drilled and plated through first. Then the copper pattern is printed onto photoresist and etched. Solder mask, then silkscreen, then the surface finish (here ENIG) go on. Finally the outline and slots are routed out with a milling bit, and the boards are usually electrically tested against the netlist.
 
 **Why the layout is generated.** The bay is only partly measured, so the outline will change. `build_board.py` builds the whole board from one block of outline numbers, so a new measurement is a one-line change followed by `python3 build_board.py && ./export.sh`. The cost is that any edit made in the GUI is lost on the next run. Once the outline is final, delete the script, and from then on the `.kicad_pcb` is the source. The script uses KiCad's `pcbnew` Python module (the SWIG API), which KiCad plans to retire, so it isn't meant to live long.
 
 ## Opening the project in KiCad
 
-KiCad's GUI runs under WSLg on WSL2: install KiCad 10 in the distribution and run `kicad` from its shell. Then:
+Install KiCad 10 and run `kicad`. On Windows with WSL2, the Linux KiCad's GUI works under WSLg. Then:
 
 1. **File > Open Project**, and choose `hardware/fit-test/sp1der-fit-test.kicad_pro`. The project's own library tables point at `sp1der.kicad_sym`, `sp1der.pretty` and the stock KiCad libraries, so it opens without any global setup.
 2. **Schematic Editor.** Click a wire or label to highlight its net. **Inspect > Electrical Rules Checker** runs ERC. Hover a symbol and press `E` to see its properties, including the footprint it maps to.
-3. **PCB Editor.** Use the **Layers** panel to show F.Cu and B.Cu one at a time. Select a track and press `` ` `` (backtick) to highlight its whole net. **Inspect > Design Rules Checker** runs DRC (tick "Test for parity between PCB and schematic"). **File > Board Setup** shows the stackup (1.2 mm, ENIG, bevelled edge connector) and every rule in [fab-notes](../../hardware/fit-test/fab-notes.md#design-rules-used).
+3. **PCB Editor.** Use the **Layers** panel to show F.Cu and B.Cu one at a time. Select a track and press `` ` `` (backtick) to highlight its whole net. **Inspect > Design Rules Checker** runs DRC (tick "Test for parity between PCB and schematic"). **File > Board Setup** shows the stackup (1.2 mm, ENIG, an edge connector without a fab bevel) and every rule in [fab-notes](../../hardware/fit-test/fab-notes.md#design-rules-used).
 4. **3D Viewer** (`Alt+3`) shows the board. The stock 3D models are a separate package, so the parts appear only if it is installed.
 5. **Gerber Viewer** (from the project window) opens the files in `fab/` after `./export.sh`, so you can check them as the fab will see them.
 
@@ -263,18 +267,18 @@ Before fitting anything:
 | Each finger ↔ its neighbours (except among 2, 11, 12) | Open | Look for a sliver between fingers under a loupe. |
 | J2 signal pins 1, 3, 5, 7, 9 ↔ anything | Open (no resistors yet) | Reject the board. |
 
-Then chamfer the tip edge if the fab didn't bevel it ([fab notes](../../hardware/fit-test/fab-notes.md#gold-fingers-and-bevelling-constraints-found)).
+Then break the tip edge lightly by hand, since the fab won't bevel it ([fab notes](../../hardware/fit-test/fab-notes.md#gold-fingers-and-bevelling-constraints-found)).
 
 ### 2. Fit test: bare board, console off and unplugged
 
 1. Remove the SP1 cover. Hold the board with FACES GBP PORT toward the Hi-Speed port side of the bay (see [orientation](#no-keying-so-orientation-marks-matter)).
 2. Lower the tongue into the slot. It should go in straight and seat with gentle pressure. Never force it.
-3. Record: does it seat fully? Do the relief slots clear the housing? Does the board stand straight? How far does its top edge sit below the underside surface? Does anything touch the spring clips? Does the cover still close?
+3. Record: does it seat fully? Do the relief slots clear the housing? Does the board stand straight? How far does its top edge sit below the underside surface? Does anything touch the spring clips? Does the cover still close? Does the board go in the reversed way at all, or does the long shoulder stop it?
 4. Take it out and look at the fingers. Even scuff marks across all 12 mean every contact touched.
 
 ### 3. Powered, bare board
 
-No resistors and no header yet: the only paths to the outside are the test points and the EXTIN pin. Solder a short wire loop into TP1 to TP4 first if the probes can't reach them in the bay.
+No resistors and no header yet: the only paths to the outside are the test points and the EXTIN pin. Solder insulated wire loops into TP1 to TP4 first (see [test points](#solder-jumpers-and-test-points)).
 
 1. Insert the board with the console off. Switch the console on.
 2. Measure against TP3:
@@ -296,10 +300,12 @@ No resistors and no header yet: the only paths to the outside are the test point
 
 ### 5. Wire the Pico 2
 
-1. Connect J2's signal pins to Pico GPIOs, configured as inputs only.
-2. Connect at least three of J2's GND pins to Pico GND pins, one beside CLK (J2-8).
-3. Connect nothing to TP1, TP2 or TP4, or to the Pico's VSYS, VBUS or 3V3 pins.
-4. Power the Pico from USB first, then the console. Switch the console off first when done.
+1. Insert the board with the console off, then switch the console on and check that TP1 reads about 12 V, which confirms the orientation. Switch off again. Do this on every insertion, **before** connecting the Pico: reversed, J2-5 carries 3.3 V into the Pico.
+2. Connect J2's signal pins to Pico GPIOs, configured as inputs only.
+3. Connect at least three of J2's GND pins to Pico GND pins, one beside CLK (J2-8).
+4. Connect nothing to TP1, TP2 or TP4, or to the Pico's VSYS, VBUS or 3V3 pins.
+5. With J2 fitted the cover can't close, and the board stands proud of the underside, so the console can't sit on its feet. Stand the console on its side. Strain-relieve the ribbon or jumpers (tape them to the console or the bench): only the connector's springs hold the board.
+6. Power the Pico from USB first, then the console. Switch the console off first when done.
 
 ## Sources
 

@@ -101,11 +101,11 @@ From the SP1ETH KiCad board ([sp1eth-pads], [sp1eth-edge]), the SP1-Breakout Ger
 
 | Property | Value | Source / notes |
 | --- | --- | --- |
-| Contacts | 12 gold fingers, 6 per face | Both boards |
-| Finger size | 1.5 mm wide, 7.0 mm long | Both boards; same pad size as the SP2 footprints |
-| Pitch | 2.0 mm on each face. The two faces are offset by 1.0 mm, so pin *n* and pin *n*+1 are 1.0 mm apart. | Both boards |
-| Tongue | 13.0 mm wide, 7.0 mm long, 0.6 mm radius on the two tip corners | Both boards |
-| Finger position | Fingers end about 0.6 mm short of the tip. The outermost fingers are 0.25 mm from the tongue's side edges. | Both boards |
+| Contacts | 12 gold fingers, 6 per face | All three boards |
+| Finger size | 1.5 mm wide, 7.0 mm long | All three boards; same pad size as the SP2 footprints |
+| Pitch | 2.0 mm on each face. The two faces are offset by 1.0 mm, so pin *n* and pin *n*+1 are 1.0 mm apart. | All three boards |
+| Tongue | 13.0 mm wide, 7.0 mm long, 0.6 mm radius on the two tip corners | All three boards |
+| Finger position | Fingers end about 0.6 mm short of the tip. The outermost fingers are 0.25 mm from the tongue's side edges. | All three boards |
 | Side relief | 2.0 mm wide slots beside the tongue. SP1-Breakout and SD2SP1: both sides, 7.0 mm deep. SP1ETH: one side, 4.0 mm deep, with a step on the other. | **Disagreement.** The tongue matches; the relief beyond it doesn't. Take the larger relief until a fit test says otherwise. |
 | Board thickness | 1.2 mm | SP1ETH and SP1-Breakout READMEs ([sp1eth-readme], [sp1brk-readme]); the SP2 boards also use 1.2 mm ([eth2gc-sp2-fp], [sd2sp2-thickness]). **Disagreement:** SP1ETH's and SD2SP1's KiCad files say 1.6 mm ([sp1eth-stackup], [sd2sp1-stackup]), probably unchanged defaults, since both READMEs say to order 1.2 mm. |
 | Keying | None in the outline. The tongue is symmetric. | All three boards. Orientation is set only by silkscreen. A reversed board swaps the two rows and mirrors them, so board finger *n* meets console pin 13 − *n* (derived from the geometry above). A board that joins pins 7 and 8 then connects 12 V (pin 5) to DO (pin 6). SP1der needs a clear orientation mark, a fit test, and pins 7 and 8 kept apart ([decision 19](decisions.md)). |
