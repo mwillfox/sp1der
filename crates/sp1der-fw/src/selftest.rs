@@ -4,19 +4,24 @@
 //! ([`pins::GEN_CLK`] and friends), never a capture input. Those GPIOs are
 //! high impedance except between [`Generator::enable`] and
 //! [`Generator::disable`], and the engine enables them only after
-//! [`check_safe`] passed. They reach the capture inputs through the
+//! [`check_safe`] passed and, with no await in between, [`recheck_quiet`]
+//! found CLK still idle and no abort pending. They reach the capture inputs through the
 //! self-test jumpers, which must never be fitted while the board is in a
 //! console or a DUT is fitted and not held in reset.
 
-use embassy_rp::gpio::{Input, Level};
+use embassy_rp::gpio::{Input, Level, Pull};
 use embassy_rp::peripherals::PIO1;
-use embassy_rp::pio::{Common, Config, Direction, Pin, ShiftConfig, ShiftDirection, StateMachine};
+use embassy_rp::pio::{
+    Common, Config, Direction, FifoJoin, Pin, ShiftConfig, ShiftDirection, StateMachine,
+};
 use embassy_time::{Duration, Instant, with_deadline};
 use fixed::FixedU32;
 use fixed::types::extra::U8;
 use sp1der_proto::{ArgField, DutSafety, ErrorKind, Refusal, SELF_TEST_WATCH_MS, SelfTestConfig};
 
-use crate::{exi, pins, programs};
+use sp1der_capture::{exi, programs};
+
+use crate::pins;
 
 /// How long the firmware watches CLK for EXI clock activity before it
 /// enables the generator: the protocol's minimum, `SELF_TEST_WATCH_MS`.
@@ -65,6 +70,35 @@ pub async fn check_safe(cfg: &SelfTestConfig, clk: &mut Input<'static>) -> Resul
     Ok(())
 }
 
+/// How long [`recheck_quiet`] busy-waits on CLK.
+const RECHECK_US: u64 = 2_000;
+
+/// Watch CLK once more, synchronously, right before the generator is
+/// enabled: the [`check_safe`] watch ended an unbounded time earlier (the
+/// engine awaited in between). Polls the pin level in a busy loop for
+/// [`RECHECK_US`] and refuses on any change. The caller enables the
+/// generator right after, with no await in between.
+pub fn recheck_quiet(clk: &Input<'static>) -> Result<(), ErrorKind> {
+    let first = clk.is_high();
+    let end = Instant::now() + Duration::from_micros(RECHECK_US);
+    let mut changes = 0u32;
+    let mut level = first;
+    while Instant::now() < end && changes < MAX_COUNTED_EDGES {
+        let now = clk.is_high();
+        if now != level {
+            changes += 1;
+            level = now;
+        }
+    }
+    if changes > 0 {
+        return Err(ErrorKind::SelfTestRefused {
+            reason: Refusal::CLOCK_ACTIVITY,
+            detail: changes,
+        });
+    }
+    Ok(())
+}
+
 /// The generator state machine (PIO1 SM0) and its pins.
 pub struct Generator {
     _common: Common<'static, PIO1>,
@@ -87,10 +121,20 @@ impl Generator {
         let dout = common.make_pio_pin(gen_pins.dout);
         let din = common.make_pio_pin(gen_pins.din);
         let mut cs = common.make_pio_pin(gen_pins.cs);
-        // Polarity assumptions (crate::exi) live in the pads, as on the
-        // capture side.
+        // Polarity assumptions (sp1der_capture::exi) live in the pads, as
+        // on the capture side.
         clk.set_output_inversion(exi::INVERT_CLK);
         cs.set_output_inversion(exi::INVERT_CS);
+        // While high impedance, pull CLK to its idle level and CS to
+        // deasserted. With the self-test jumpers fitted, a floating
+        // generator CLK would otherwise toggle the capture CLK input and
+        // make the clock check refuse. These GPIOs are never console-facing.
+        clk.set_pull(if exi::INVERT_CLK {
+            Pull::Up
+        } else {
+            Pull::Down
+        });
+        cs.set_pull(if exi::INVERT_CS { Pull::Up } else { Pull::Down });
 
         let prog = common.load_program(&programs::generator());
         let mut cfg = Config::default();
@@ -102,6 +146,8 @@ impl Generator {
             direction: ShiftDirection::Right,
             auto_fill: true,
         };
+        // 8 words of TX FIFO: more than one transaction per feed.
+        cfg.fifo_join = FifoJoin::TxOnly;
         sm.set_config(&cfg);
         // High impedance until a test runs.
         sm.set_pin_dirs(Direction::In, &[&clk, &dout, &din, &cs]);
@@ -127,7 +173,7 @@ impl Generator {
 
     /// Drive the idle levels, enable the outputs and start the state
     /// machine at `clock_hz` (checked with [`Generator::check_clock`]).
-    /// Only after [`check_safe`] passed.
+    /// Only after [`check_safe`] and [`recheck_quiet`] passed.
     pub fn enable(&mut self, clock_hz: u32) {
         // div = sys / (2 * clock), 16.8 fixed point.
         let div_bits = (u64::from(self.sys_hz) << 8) / (2 * u64::from(clock_hz));
@@ -158,84 +204,5 @@ impl Generator {
         let [clk, dout, din, cs] = &self.pins;
         self.sm.set_pin_dirs(Direction::In, &[clk, dout, din, cs]);
         self.sm.clear_fifos();
-    }
-}
-
-/// The generated traffic. **Provisional:** the host must reproduce it from
-/// the seed to check the capture, so it moves into a crate the host shares
-/// when the host side of the self-test is written (M1).
-///
-/// Transaction `i`: 1 to 8 bytes (xorshift32), random DO and DI bytes,
-/// clocked full duplex, `exi::MSB_FIRST` bit order.
-pub struct Pattern {
-    state: u32,
-    remaining: u32,
-    words: [u32; Self::MAX_WORDS],
-    len: usize,
-    pos: usize,
-}
-
-impl Pattern {
-    const MAX_BYTES: u32 = 8;
-    /// Header word plus 2 bits a bit time, 16 bit times a word.
-    const MAX_WORDS: usize = 1 + (Self::MAX_BYTES as usize * 8 * 2).div_ceil(32);
-
-    /// The traffic for `transactions` transactions from `seed`.
-    pub fn new(seed: u32, transactions: u32) -> Self {
-        Pattern {
-            // xorshift32 must not start at 0.
-            state: if seed == 0 { 0x9E37_79B9 } else { seed },
-            remaining: transactions,
-            words: [0; Self::MAX_WORDS],
-            len: 0,
-            pos: 0,
-        }
-    }
-
-    fn next_random(&mut self) -> u32 {
-        let mut x = self.state;
-        x ^= x << 13;
-        x ^= x >> 17;
-        x ^= x << 5;
-        self.state = x;
-        x
-    }
-
-    /// The next word for the generator FIFO, or `None` when every
-    /// transaction has been handed out.
-    pub fn peek(&mut self) -> Option<u32> {
-        if self.pos == self.len {
-            if self.remaining == 0 {
-                return None;
-            }
-            self.remaining -= 1;
-            self.fill();
-        }
-        Some(self.words[self.pos])
-    }
-
-    /// Consume the word [`Pattern::peek`] returned.
-    pub fn advance(&mut self) {
-        self.pos += 1;
-    }
-
-    fn fill(&mut self) {
-        let bytes = 1 + self.next_random() % Self::MAX_BYTES;
-        let bits = bytes * 8;
-        self.words = [0; Self::MAX_WORDS];
-        self.words[0] = bits - 1;
-        let mut bit = 0usize;
-        for _ in 0..bytes {
-            let r = self.next_random();
-            let (dout, din) = (r as u8, (r >> 8) as u8);
-            for i in 0..8 {
-                let group =
-                    u32::from(exi::wire_bit(dout, i)) | (u32::from(exi::wire_bit(din, i)) << 1);
-                self.words[1 + bit / 16] |= group << (2 * (bit % 16));
-                bit += 1;
-            }
-        }
-        self.len = 1 + (bits as usize * 2).div_ceil(32);
-        self.pos = 0;
     }
 }

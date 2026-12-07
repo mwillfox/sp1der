@@ -27,7 +27,7 @@ use embassy_rp::Peri;
 use embassy_rp::gpio::{Input, Pin, Pull};
 use sp1der_proto::{PinAssignment, Signal};
 
-use crate::exi;
+use sp1der_capture::exi;
 
 /// Hardware name reported in `DeviceInfo`: a bare Pico 2 bench setup. The
 /// SP1der board reports its name and revision once it exists.

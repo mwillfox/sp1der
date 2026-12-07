@@ -21,6 +21,8 @@ cargo run --release              # flash over a debug probe with probe-rs, strea
 
 Stack overflow faults instead of corrupting memory: `main` sets the Cortex-M33 stack limit register (MSPLIM) to the end of the statics, so no `flip-link` is needed.
 
+The hardware-independent half of the capture lives in [`crates/sp1der-capture`](../sp1der-capture): the PIO programs, the stream parser, the EXI assumptions and the self-test traffic. It is a member of the root workspace, so `cargo test` at the repository root tests it on the host, and the host can reproduce the self-test traffic from it.
+
 ## Pins
 
 The same assignment works on the SP1der board and on a loose Pico 2. It is defined once, in [`src/pins.rs`](src/pins.rs), and reported in `DeviceInfo` as the pin map.
@@ -48,33 +50,54 @@ The same assignment works on the SP1der board and on a loose Pico 2. It is defin
 
 ### Protocol capture (PIO0)
 
-Two state machines watch the inputs; neither drives a pin.
+Two state machines watch the inputs; neither drives a pin. Their programs are in [`sp1der_capture::programs`](../sp1der-capture/src/programs.rs).
 
 - **Sampler (SM0).** Waits for each sampling edge of CLK and shifts in a 4-bit sample: CLK, DO, DI, CS. CLK was just seen high, so bit 0 marks a real sample. 8 samples fill a word, and DMA moves each word into the ring buffer. That is 4 bits per edge: about 13.5 MB/s during bursts at 27 MHz, nothing while the bus is idle.
-- **CS watcher (SM1).** Counts a 30-bit timestamp (one count per 3 system clocks, 20 ns at 150 MHz) and pushes one event word per CS edge. At each assert it raises a PIO IRQ flag. The sampler checks the flag after each sample and, when set, clears it and inserts a marker nibble, so each CS window is marked inside the sample stream itself.
-- **Parser** ([`src/parser.rs`](src/parser.rs)). Pairs marked windows with assert events, builds the transaction's DO and DI bytes, and emits transaction records (timestamped at the assert edge) and edge records for each CS edge. A window that ends with no later activity is closed by flushing the sampler's partial word (`push noblock`). The parser has no hardware dependencies, so it can move into a host-testable crate.
+- **CS watcher (SM1).** Counts a 30-bit timestamp (one count per 3 system clocks, 20 ns at 150 MHz) and pushes one event word per CS edge. At each assert it raises a PIO IRQ flag.
+- **Window markers.** The sampler checks the flag after each sample. When it is set, the next loop takes its sample, then inserts a marker nibble and clears the flag. Each CS window is therefore marked inside the sample stream itself, after its second sample.
+- **Timing.** The marker work is split across two loops, so no path runs more than 3 instructions between a sampling edge and the next `wait 0`. At 150 MHz that `wait 0` always issues while CLK is still low, for clocks up to about 30 MHz: at 27 MHz the low half lasts from 2.8 to 5.6 system clocks after the edge, and the `wait 0` issues 4 to 5 clocks after it. No overclock is needed.
+- **Parser** ([`sp1der_capture::parser`](../sp1der-capture/src/parser.rs)). Pairs marked windows with assert events, builds the transaction's DO and DI bytes, and emits transaction records (timestamped at the assert edge) and edge records for each CS edge. A window that ends with no later activity is closed by flushing the sampler's partial word (`push noblock`). Timestamps use 128-bit arithmetic, so they stay exact for any capture length.
 
-Polarity assumptions (CS active low, sampling on the rising edge, MSB first) are not `verified` in [exi-facts.md](../../docs/exi-facts.md). They live in [`src/exi.rs`](src/exi.rs) and are applied through pad input and output inversion and the byte assembler's bit order, so the PIO programs themselves never depend on them (hard rule 4).
+**Consistency checks.** The parser checks every marker-to-event pairing and reports a desync when one cannot be right:
+
+- a marker with no assert event before it;
+- an assert event later than the word that holds its marker;
+- a marker whose second held sample has CS deasserted.
+
+The engine then restarts both streams together and sends an overflow record, so a slip is never silent and never lasts.
+
+Polarity assumptions (CS active low, sampling on the rising edge, MSB first) are not `verified` in [exi-facts.md](../../docs/exi-facts.md). They live in [`sp1der_capture::exi`](../sp1der-capture/src/exi.rs) and are applied through pad input and output inversion and the byte assembler's bit order, so the PIO programs themselves never depend on them (hard rule 4).
 
 Known limits of the draft, for M1 and M4:
 
-- A sample taken after CLK has already fallen (the timing margin at high clock rates) reads as padding and is lost; the parser counts such nibbles where it can.
-- A window whose first clock edge comes within about 4 system clocks of its CS assert gets its marker one sample late.
+- A sample taken after CLK has already fallen reads as padding and is lost; the parser counts such nibbles where it can. Above about 30 MHz the sampler cannot keep up at 150 MHz.
+- A window whose first clock edge comes within about 4 system clocks of its CS assert gets its marker one sample late, and its first bit lands in the previous window.
+- A window with a single clock edge cannot be marked; the parser reports a desync.
 - Clock edges with CS deasserted (other devices on the shared lines) are counted and dropped; transactions framed by clock gaps are not produced yet.
 - The clock frequency field of transaction records is 0 (unknown).
 
-### DMA ring buffer
+### Buffers and data loss
 
-DMA channel 0 copies sampler words into a 384 KiB ring and chains to channel 1, which writes the ring's start address back into channel 0's write-address trigger register, so the next lap starts at once. The DMA's own address wrapping only covers rings up to 32 KiB. Each lap raises `DMA_IRQ_1`, which counts laps, so the writer's position is exact however far the reader falls behind. The DMA never waits for the reader. When the writer gets more than a ring ahead, the capture loop sends an overflow record and resynchronizes at the next CS window. A CS watcher event queue that fills, or a state machine stalled on a full FIFO, is reported the same way. Loss is never silent.
+- **Ring.** DMA channel 0 copies sampler words into a 256 KiB ring and chains to channel 1, which writes the ring's start address back into channel 0's write-address trigger register, so the next lap starts at once. (The DMA's own address wrapping only covers rings up to 32 KiB.)
+- **Laps.** Each lap raises `DMA_IRQ_1`, which counts laps, so the writer's position is exact however far the reader falls behind. The DMA never waits for the reader. `Capture::next_word` refuses a word the writer has lapped, checking before and after the read.
+- **Events.** CS watcher events reach the CPU through `PIO0_IRQ_1`, which moves them, stamped with the device clock, into a 16,384-event queue (128 KiB). The stamp resolves the 30-bit counter's wraps (every 21.5 s at 150 MHz). The parser takes events only when it needs them, so they wait in that queue in step with the sampler words in the ring.
+- **Loss.** A ring overrun, a full event queue, a state machine stalled on a full FIFO, or a parser desync is data loss. The engine stops both state machines, drops every unread word and event, restarts both streams at the same moment, and sends an overflow record. The parser continues with a time offset, at the next complete window. Loss is never silent.
 
-CS watcher events reach the CPU through `PIO0_IRQ_1`, which stamps each with the device clock. The stamp resolves the 30-bit counter's wraps (every 21.5 s at 150 MHz).
+### Bounded waits (hard rule 6)
+
+- The capture loop wakes every 100 µs. Each pass through the parser stops after 5 ms, on an abort, or at the capture's deadline (trigger timeout or max duration). Traffic faster than USB can carry ends in overflow records, never in a loop that cannot be stopped.
+- Every USB frame write times out after 250 ms. A frame that times out is dropped and counted as an overflow in `Finished`. Its `seq` was used, so the host sees a gap.
+- After the capture stops, the engine sends what is left for at most 2 s, then reports the rest as lost.
 
 ### Self-test (PIO1)
 
 - **Safety checks first** ([`src/selftest.rs`](src/selftest.rs)). The firmware watches CLK for 100 ms (`SELF_TEST_WATCH_MS`) and refuses with `ClockActivity` on any edge. A bare Pico 2 cannot sense SP1's 3.3 V (`ConsolePowered` stays reserved) or the DUT supply, and cannot hold a DUT in reset, so "hold the DUT in reset" is refused with `DutResetUnavailable`. The host must have the operator confirm the board is out of a console.
-- **Generator.** One state machine drives CLK (side-set), CS (`SET`) and DO and DI (`OUT`) on the generator GPIOs, so it plays both the master and the device. Data changes while CLK is low and is steady across the sampling edge. The generator clock is half the state machine clock, from about 1.1 kHz to 75 MHz at 150 MHz. Its GPIOs are high impedance before and after the test.
-- **Traffic.** Transactions of 1 to 8 bytes with random DO and DI bytes, from a xorshift32 seeded by the command. This pattern is provisional: the host must reproduce it, so it moves into a crate the host shares when the host side of the self-test is written.
-- The self-test arms a protocol capture with an immediate trigger, feeds the generator and finishes with `SelfTestDone` once every transaction has arrived.
+- **Last check before driving.** Right before the generator is enabled, with no await in between, the engine checks for a pending abort and watches CLK again for 2 ms in a busy loop. This closes the gap after the first watch.
+- **Generator.** One state machine drives CLK (side-set), CS (`SET`) and DO and DI (`OUT`) on the generator GPIOs, so it plays both the master and the device. Data changes while CLK is low and is steady across the sampling edge. The first clock edge comes 9 state machine cycles after CS asserts. The generator clock is half the state machine clock, from about 1.1 kHz to 75 MHz at 150 MHz.
+- **Generator pins at rest.** The GPIOs are high impedance before and after the test. While high impedance, CLK is pulled to its idle level and CS to deasserted. With the jumpers fitted, the capture inputs then stay quiet during the clock check instead of floating.
+- **Traffic** ([`sp1der_capture::pattern`](../sp1der-capture/src/pattern.rs)). Transactions of 1 to 8 bytes with random DO and DI bytes, from a xorshift32 seeded by the command. Provisional, and shared, so the host can reproduce it.
+- **Run.** The self-test arms a protocol capture with an immediate trigger, feeds the generator's 8-word TX FIFO every 100 µs, and finishes with `SelfTestDone` once every transaction has arrived.
+- **Panics and faults** ([`src/fault.rs`](src/fault.rs)). They first stop PIO1, force the generator GPIOs' output enable off, and stop the ring DMA, then log and halt. If a stack overflow faults with no stack left for the handler, the core can lock up before that cleanup; M1 should check whether the watchdog or lockup reset covers it.
 
 ### USB
 
@@ -88,7 +111,7 @@ Commands: `GetInfo`, `GetStatus`, `Abort`, `Arm` (protocol mode; immediate or CS
 
 ### Versions
 
-The pre-1.0 embassy crates are pinned to exact versions in `Cargo.toml`: embassy-rp 0.10.0, embassy-executor 0.10.0, embassy-usb 0.6.0, embassy-time 0.5.1, embassy-sync 0.8.0, embassy-futures 0.1.2, and pio 0.3.0 (the version embassy-rp 0.10 loads). embassy-rp 0.10.0 has [embassy#6015](https://github.com/embassy-rs/embassy/issues/6015): the executor stalls when several `Pio` instances are dropped after `main` returns. The fix is on embassy's main branch, not in a release yet. The firmware moves every PIO object into a task that never ends, and `main` never returns.
+The pre-1.0 embassy crates are pinned to exact versions in `Cargo.toml`: embassy-rp 0.10.0, embassy-executor 0.10.0, embassy-usb 0.6.0, embassy-time 0.5.1, embassy-sync 0.8.0, embassy-futures 0.1.2. `sp1der-capture` pins pio 0.3.0, the version embassy-rp 0.10 loads. embassy-rp 0.10.0 has [embassy#6015](https://github.com/embassy-rs/embassy/issues/6015): the executor stalls when several `Pio` instances are dropped after `main` returns. The fix is on embassy's main branch, not in a release yet. The firmware moves every PIO object into a task that never ends, and `main` never returns.
 
 ## Testing the PIO programs off hardware
 
@@ -98,4 +121,4 @@ Checked in December 2026; nothing found runs these programs unmodified.
 - [rp2040-pio-emulator](https://github.com/NathanY3G/rp2040-pio-emulator) (`pioemu`, Python) emulates one state machine, not a whole PIO block, and does not implement the `IRQ` instruction or `WAIT IRQ`. The sampler and the CS watcher run together and talk through an IRQ flag.
 - The official `pioasm` assembles programs but does not simulate them.
 
-So M1 tests the programs on hardware, with the loopback self-test. If off-hardware tests become worth it, the options are adding `wait jmppin` and IRQ status to picoem's `PioBlock` upstream, or a small instruction-level model of the subset these programs use, driven by recorded or synthetic pin traces.
+So M1 tests the programs on hardware, with the loopback self-test. What can be tested without the PIO is tested on the host: `sp1der-capture`'s unit tests cover the parser (pairing, empty windows, padding, desync detection, timestamps over long captures), the generator's word encoding, and the programs' sizes and wrap points. If off-hardware tests become worth it, the options are adding `wait jmppin` and IRQ status to picoem's `PioBlock` upstream, or a small instruction-level model of the subset these programs use, driven by recorded or synthetic pin traces.

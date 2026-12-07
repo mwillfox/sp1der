@@ -22,6 +22,7 @@ bench = false
 
 [dependencies]
 sp1der-proto = { path = "../sp1der-proto" }
+sp1der-capture = { path = "../sp1der-capture", features = ["defmt"] }
 
 # Pre-1.0 embassy crates are pinned to exact versions (AGENTS.md, Conventions).
 # embassy-rp 0.10.0 has embassy#6015 (an executor stall when several `Pio`
@@ -32,16 +33,12 @@ embassy-usb = { version = "=0.6.0", default-features = false, features = ["defmt
 embassy-time = { version = "=0.5.1", features = ["defmt", "defmt-timestamp-uptime"] }
 embassy-sync = { version = "=0.8.0", features = ["defmt"] }
 embassy-futures = "=0.1.2"
-# embassy-rp 0.10 loads programs built with pio 0.3.
-pio = "=0.3.0"
 
 cortex-m = { version = "0.7.7", features = ["inline-asm"] }
 cortex-m-rt = "0.7.5"
 defmt = "1.0.1"
 defmt-rtt = "1.0.0"
-panic-probe = { version = "1.0.0", features = ["print-defmt"] }
 static_cell = "2.1.1"
-heapless = "0.9"
 fixed = "1.28"
 
 [profile.dev]

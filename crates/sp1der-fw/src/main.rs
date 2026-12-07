@@ -5,13 +5,15 @@
 //! jumpers. See `README.md` in this crate for the design, pins and limits.
 //!
 //! - [`pins`]: the GPIO assignment.
-//! - [`exi`]: the unverified EXI facts the firmware relies on, in one place.
-//! - [`programs`]: the PIO programs (sampler, CS watcher, generator).
 //! - [`capture`]: PIO0, the DMA ring buffer and the event queue.
-//! - [`parser`]: PIO words to capture records.
 //! - [`selftest`]: the self-test safety checks and the generator on PIO1.
+//! - [`fault`]: panic and fault handlers that make the outputs safe first.
 //! - [`engine`]: runs `Arm` and `SelfTest`.
 //! - [`usb`]: the USB device and the command loop.
+//!
+//! The PIO programs, the stream parser, the EXI assumptions and the
+//! self-test traffic are hardware-independent and live in `sp1der-capture`
+//! (`crates/sp1der-capture`), where `cargo test` checks them on the host.
 
 #![no_std]
 #![no_main]
@@ -20,21 +22,19 @@
 
 mod capture;
 mod engine;
-mod exi;
-mod parser;
+mod fault;
 mod pins;
-mod programs;
 mod selftest;
 mod state;
 mod usb;
 
+use defmt_rtt as _;
 use embassy_executor::Spawner;
 use embassy_rp::interrupt::{InterruptExt, Priority};
 use embassy_rp::peripherals::{PIO0, PIO1, USB};
 use embassy_rp::pio::{self, Pio};
 use embassy_rp::{bind_interrupts, clocks, interrupt};
 use static_cell::StaticCell;
-use {defmt_rtt as _, panic_probe as _};
 
 bind_interrupts!(struct Irqs {
     USBCTRL_IRQ => embassy_rp::usb::InterruptHandler<USB>;
@@ -91,12 +91,12 @@ async fn main(spawner: Spawner) {
     let driver = embassy_rp::usb::Driver::new(p.USB, Irqs);
     let (device, tx, ep_out) = usb::build(driver, serial);
 
-    static PARSER: StaticCell<parser::Parser> = StaticCell::new();
+    static PARSER: StaticCell<sp1der_capture::parser::Parser> = StaticCell::new();
     let engine = engine::Engine {
         capture,
         generator,
         inputs,
-        parser: PARSER.init(parser::Parser::new()),
+        parser: PARSER.init(sp1der_capture::parser::Parser::new()),
         tx,
         sys_hz,
     };
