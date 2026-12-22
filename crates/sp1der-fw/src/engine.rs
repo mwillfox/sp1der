@@ -5,7 +5,9 @@
 //! deadline, whichever is first. The pass checks the clock and the abort
 //! flag every time [`Pump::next`] returns: after every send, and at least
 //! every `sp1der_capture::stream::STEPS_PER_CALL` (256) parser steps, an
-//! estimated fraction of a millisecond with no await (M1 measures it). So a
+//! estimated fraction of a millisecond with no await (M1 measures it).
+//! After each such run ([`Drain::Yield`]) the engine yields the executor, so
+//! the command task and USB are never held off longer than that. So a
 //! pass overruns its end by at most one send. One send is one message, or
 //! one record with all its parts, and takes at most `usb::WRITE_TIMEOUT`
 //! (250 ms) in all:
@@ -16,7 +18,7 @@
 //!   usually, about 35 ms with the largest record.
 //! - **Host stopped reading:** the first send to time out costs up to
 //!   250 ms and marks the link stalled. From then on capture data is
-//!   dropped at once and counted as overflow, except for one probe of at
+//!   dropped at once, one overflow per send, except for one probe of at
 //!   most `usb::PROBE_TIMEOUT` (2 ms) every `usb::PROBE_INTERVAL` (10 ms).
 //!   So later passes last at most about 7 ms. The one-off messages
 //!   (`Triggered`, `Finished`) are still tried, with up to 250 ms each.
@@ -36,10 +38,12 @@
 //! **Loss.** Every loss comes from [`Pump`], in stream order, before any
 //! record it affects, and once (see `sp1der_capture::stream`). The engine
 //! sends one overflow record for each. `overflows` in `Status` and
-//! `Finished` counts those records and every frame the device dropped.
+//! `Finished` counts those records and every send (message or record,
+//! once however many frames) the device failed to send whole.
 
 use core::sync::atomic::Ordering::Relaxed;
 
+use embassy_futures::yield_now;
 use embassy_time::{Duration, Instant, Ticker};
 use sp1der_capture::exi;
 use sp1der_capture::parser::{Out, Parser, TriggerMode};
@@ -376,7 +380,9 @@ impl Engine {
                 Drain::CaughtUp => return Drained::CaughtUp,
                 Drain::Loss(loss) => self.report_loss(cx, loss).await,
                 Drain::Out(out) => self.send(cx, out).await,
-                Drain::Yield => {}
+                // Let the command task (an `Abort` `Ack`, `GetStatus`) and USB
+                // run: a long backlog would otherwise hold the executor.
+                Drain::Yield => yield_now().await,
             }
             if ABORT.signaled() || Instant::now() >= end {
                 return Drained::Early;

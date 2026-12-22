@@ -288,13 +288,13 @@ impl Capture {
     /// Push the sampler's partly filled ISR now, and wait (bounded) until
     /// the DMA has moved it into the ring. Safe at any point of the
     /// program, running or halted: every nibble is shifted in by one
-    /// instruction. Returns whether the FIFO emptied.
+    /// instruction. Returns whether the FIFO emptied. Does nothing and
+    /// returns `false` if CS reads asserted while the state machines run
+    /// (see [`push_if_quiet`]).
     fn flush_sampler(&mut self) -> bool {
-        // SAFETY: `push noblock` only moves the ISR to the RX FIFO (or
-        // drops it if the FIFO is full, which sets the stall flag the
-        // stall check reports as data loss); it does not change the
-        // program flow.
-        unsafe { self.sampler.exec_instr(programs::PUSH_NOBLOCK) };
+        if !push_if_quiet(self.stopped) {
+            return false;
+        }
         for _ in 0..SPIN_LIMIT {
             if self.sampler.rx().empty() {
                 // The DMA has read the word; give its write a moment.
@@ -303,14 +303,6 @@ impl Capture {
             }
         }
         false
-    }
-
-    /// Whether a flush cannot disturb a window's burst: the state machines
-    /// are halted, or CS reads deasserted now. The SIO input is read after
-    /// the pad's inversion (`exi::INVERT_CS`), as the PIO sees it: 1 is
-    /// asserted.
-    fn quiet_bus(&self) -> bool {
-        self.stopped || pac::SIO.gpio_in(0).read() & (1 << pins::CS) == 0
     }
 
     /// Captured bytes waiting in the ring, for `GetStatus`.
@@ -439,10 +431,11 @@ impl Streams for Capture {
     ///   takes one of the sampler's cycles. In a 27 MHz burst that can
     ///   make its next `wait 0` a cycle late and cost it an edge, silently.
     ///   So while the state machines run, each flush happens only if CS
-    ///   reads deasserted right before it (and the pump asks only once the
-    ///   open window's deassert has arrived). A window that asserts in the
-    ///   few cycles between that read and the flush can still lose an
-    ///   edge; M1 measures it.
+    ///   reads deasserted right before it, with interrupts masked from the
+    ///   read to the flush ([`push_if_quiet`]), and the pump asks only
+    ///   once the open window's deassert has arrived. A window that
+    ///   asserts in that gap (5 instructions, about 7 to 10 system clocks
+    ///   in the release build) can still lose an edge; M1 measures it.
     /// - **Exact.** The second flush must push an empty word: then no
     ///   sample was taken between the two, and the program counter says
     ///   whether the sampler is waiting to mark a window. Events are
@@ -452,12 +445,12 @@ impl Streams for Capture {
     ///   have been flushed without it, so there is no settle point.
     fn settle_point(&mut self) -> Option<SettlePoint> {
         let events = EVENTS.len();
-        if !self.quiet_bus() || !self.flush_sampler() {
+        if !self.flush_sampler() {
             return None;
         }
         let first = self.update_writer();
         let pc = pac::PIO0.sm(SAMPLER_SM).addr().read().addr();
-        if !self.quiet_bus() || !self.flush_sampler() {
+        if !self.flush_sampler() {
             return None;
         }
         let end = self.update_writer();
@@ -506,6 +499,37 @@ fn input_pins(cfg: &mut Config<'static, PIO0>, in_base: u8, jmp_pin: u8) {
         cfg.set_pins(p);
         cfg.set_exec(e);
     }
+}
+
+/// Execute `push noblock` on the sampler, unless the state machines run
+/// (`!stopped`) and CS reads asserted. Returns whether it executed.
+///
+/// The executed instruction takes one of the sampler's cycles, which a
+/// 27 MHz burst cannot spare (see `programs::sampler`). So CS is read and
+/// the instruction written with interrupts masked and nothing else in
+/// between: no interrupt (the event interrupt that a CS assert raises,
+/// say) can widen the gap between the read and the write. A window whose
+/// CS assert reaches the input inside that gap can still have the push
+/// land in its first edges; the README gives the gap in system clocks.
+///
+/// The CS input is read from SIO after the pad's inversion
+/// (`exi::INVERT_CS`), as the PIO sees it: 1 is asserted. `push noblock`
+/// only moves the ISR to the RX FIFO (or drops it if the FIFO is full,
+/// which sets the stall flag the stall check reports as data loss); it
+/// does not change the program flow, so it is safe at any point of the
+/// program.
+#[inline(never)]
+fn push_if_quiet(stopped: bool) -> bool {
+    cortex_m::interrupt::free(|_| {
+        if !stopped && pac::SIO.gpio_in(0).read() & (1 << pins::CS) != 0 {
+            return false;
+        }
+        pac::PIO0
+            .sm(SAMPLER_SM)
+            .instr()
+            .write(|w| w.set_instr(programs::PUSH_NOBLOCK));
+        true
+    })
 }
 
 fn lap_pending() -> bool {
