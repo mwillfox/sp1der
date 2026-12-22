@@ -541,7 +541,7 @@ pub fn self_test_action(hold_dut_in_reset: bool, confirmed: bool) -> OperatorAct
         kind: OperatorActionKind::ConfirmBenchSetup,
         required: !confirmed,
         instruction: format!(
-            "Fit the self-test jumpers, then confirm that the board is not in a console and {dut}."
+            "Confirm the board is not in a console and {dut}, then fit the self-test jumpers."
         ),
         notes: vec![
             SELF_TEST_NEVER_NOTE.into(),
@@ -779,9 +779,10 @@ pub trait Device {
     /// Take up to `max` captured records, oldest first. Records are kept
     /// until taken, also after the capture finishes.
     ///
-    /// This only drains records that [`Device::wait`] already received; it
-    /// never reads the transport, so it cannot fail or block. Call `wait`
-    /// to receive more and to learn about stream errors.
+    /// This only drains records already received: by [`Device::wait`], or
+    /// by [`Device::arm`] and [`Device::abort`] while they wait for their
+    /// replies. It never reads the transport, so it cannot fail or block.
+    /// Call `wait` to receive more and to learn about stream errors.
     fn take_records(&mut self, max: usize) -> Vec<Record>;
 
     /// The header for the capture file, once the capture has triggered.
