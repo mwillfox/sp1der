@@ -305,6 +305,14 @@ impl Capture {
         false
     }
 
+    /// Whether a flush cannot disturb a window's burst: the state machines
+    /// are halted, or CS reads deasserted now. The SIO input is read after
+    /// the pad's inversion (`exi::INVERT_CS`), as the PIO sees it: 1 is
+    /// asserted.
+    fn quiet_bus(&self) -> bool {
+        self.stopped || pac::SIO.gpio_in(0).read() & (1 << pins::CS) == 0
+    }
+
     /// Captured bytes waiting in the ring, for `GetStatus`.
     fn report_level(&mut self) {
         let writer = self.update_writer();
@@ -405,6 +413,16 @@ impl Streams for Capture {
         !EVENTS.is_empty()
     }
 
+    fn newest_is_deassert(&self) -> Option<bool> {
+        EVENTS.newest_is_deassert()
+    }
+
+    fn has_unread(&self) -> bool {
+        // `writer` is the last estimate; a newer word only makes this true
+        // later, which is safe for `Pump::abandon`.
+        self.reader < self.writer || !EVENTS.is_empty()
+    }
+
     /// A stall or event gap not reached yet. Also updates the buffer level
     /// for `GetStatus`.
     fn check_loss(&mut self) -> Option<Loss> {
@@ -416,24 +434,37 @@ impl Streams for Capture {
     }
 
     /// Flush the sampler twice, reading its program counter in between.
-    /// The second flush must push an empty word: then no sample was taken
-    /// between the two, and the program counter says whether the sampler
-    /// is waiting to mark a window. Events are counted before the first
-    /// flush, so every sample before them is in the ring.
+    ///
+    /// - **Only between windows.** A `push noblock` executed by the CPU
+    ///   takes one of the sampler's cycles. In a 27 MHz burst that can
+    ///   make its next `wait 0` a cycle late and cost it an edge, silently.
+    ///   So while the state machines run, each flush happens only if CS
+    ///   reads deasserted right before it (and the pump asks only once the
+    ///   open window's deassert has arrived). A window that asserts in the
+    ///   few cycles between that read and the flush can still lose an
+    ///   edge; M1 measures it.
+    /// - **Exact.** The second flush must push an empty word: then no
+    ///   sample was taken between the two, and the program counter says
+    ///   whether the sampler is waiting to mark a window. Events are
+    ///   counted before the first flush, so every sample before them is in
+    ///   the ring; if any event arrived meanwhile (the count changed, or
+    ///   one is still in the watcher's FIFO), the sample it goes with may
+    ///   have been flushed without it, so there is no settle point.
     fn settle_point(&mut self) -> Option<SettlePoint> {
         let events = EVENTS.len();
-        if !self.flush_sampler() {
+        if !self.quiet_bus() || !self.flush_sampler() {
             return None;
         }
         let first = self.update_writer();
         let pc = pac::PIO0.sm(SAMPLER_SM).addr().read().addr();
-        if !self.flush_sampler() {
+        if !self.quiet_bus() || !self.flush_sampler() {
             return None;
         }
         let end = self.update_writer();
         let quiet = end == first + 1
             && RING[(first % RING_WORDS as u64) as usize].load(Ordering::Relaxed) == 0;
-        if !quiet {
+        let watcher_idle = pac::PIO0.fstat().read().rxempty() & (1 << WATCHER_SM) != 0;
+        if !quiet || !watcher_idle || EVENTS.len() != events {
             return None;
         }
         let marker_pending = programs::sampler_marker_pending(pc.wrapping_sub(self.origins.0))?;

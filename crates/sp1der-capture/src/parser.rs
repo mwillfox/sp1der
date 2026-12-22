@@ -49,6 +49,14 @@
 //! window's records, and drops both transactions; their edge records are
 //! still emitted, because the event times are exact.
 //!
+//! A window with two clock edges whose deassert beats the sampler clearing
+//! the flag is flagged empty too, but it has its own marker, so the marker
+//! the parser pairs with the next window is really this one's. That next
+//! window then gets no sample of its own before the next marker, which a
+//! real window of three or more edges always does. The parser checks this
+//! and returns [`Desync::AmbiguousShift`] instead of pairing every later
+//! window one off.
+//!
 //! Known limits, to settle in M1 and M4:
 //! - A window whose first clock edge comes within about 4 system clocks
 //!   (27 ns at 150 MHz) of its assert edge gets its marker one sample late,
@@ -56,6 +64,9 @@
 //! - A clockless or single-edge window directly followed by another window,
 //!   with no settle point between them, is reported as a loss, as above,
 //!   even when it really was clockless.
+//! - The shift check above also fires (a desync, so a restart) when the
+//!   window after an empty-flagged one really has only one or two clock
+//!   edges.
 //! - Clock edges with CS deasserted (other devices on the shared lines) are
 //!   counted and dropped; transactions framed by clock gaps
 //!   (`ChipSelect::NONE`) are not produced yet.
@@ -142,6 +153,11 @@ pub enum Desync {
     AssertAfterMarker,
     /// A marker followed a sample with CS deasserted.
     ShortWindow,
+    /// The window opened after an empty-flagged one got no sample of its
+    /// own before the next marker: the empty-flagged window had its own
+    /// marker after all (its deassert raced the sampler clearing the flag),
+    /// so markers and windows are one apart.
+    AmbiguousShift,
 }
 
 /// Why [`Parser::poll`] stopped.
@@ -255,6 +271,9 @@ pub struct Parser {
     ambiguous: bool,
     /// ... and the loss has been reported.
     ambiguous_reported: bool,
+    /// The open window was opened after an empty-flagged one: CS-asserted
+    /// samples it got after the held ones (saturating).
+    ambiguous_samples: Option<u8>,
     queue: Deque<Out, 8>,
     clear_on_poll: bool,
     out: [u8; TX_BYTES],
@@ -288,6 +307,7 @@ impl Parser {
             stale_start: false,
             ambiguous: false,
             ambiguous_reported: false,
+            ambiguous_samples: None,
             queue: Deque::new(),
             clear_on_poll: false,
             out: [0; TX_BYTES],
@@ -339,6 +359,7 @@ impl Parser {
         self.stale_start = false;
         self.ambiguous = false;
         self.ambiguous_reported = false;
+        self.ambiguous_samples = None;
         self.clear_on_poll = false;
         self.clear_bytes();
     }
@@ -367,6 +388,27 @@ impl Parser {
     /// checks its own queue.)
     pub fn wants_settle(&self) -> bool {
         self.open.is_some() || !self.events.is_empty()
+    }
+
+    /// Whether a window is open (its deassert not consumed yet).
+    pub fn window_open(&self) -> bool {
+        self.open.is_some()
+    }
+
+    /// Whether the newest event in the lookahead is a deassert, or `None`
+    /// if the lookahead is empty.
+    pub fn newest_is_deassert(&self) -> Option<bool> {
+        self.events.back().map(|e| e.deassert)
+    }
+
+    /// Whether the parser holds input it has not finished with: a word
+    /// part way, a marker being resolved, events, or records to return.
+    /// (An open window is not counted: [`Parser::finish`] closes it.)
+    pub fn has_unread(&self) -> bool {
+        self.nibbles_left != 0
+            || self.start_pending.is_some()
+            || !self.events.is_empty()
+            || !self.queue.is_empty()
     }
 
     /// Apply a settle point, taken when [`Poll::NeedWord`] had no word to
@@ -509,6 +551,13 @@ impl Parser {
         // Close the window before it first: the next window's bytes go in
         // the same buffers, so its transaction must be sent first.
         if self.open.is_some() {
+            // A window opened after an empty-flagged one that got no
+            // sample of its own: its marker was the empty-flagged window's
+            // own (see `Desync::AmbiguousShift`), and this marker is its.
+            // Every pairing from here would be one window off.
+            if self.ambiguous_samples.take() == Some(0) {
+                return Step::Desync(Desync::AmbiguousShift);
+            }
             self.finish_window();
             return Step::Again;
         }
@@ -576,6 +625,11 @@ impl Parser {
         });
         for s in held {
             self.commit(*s);
+        }
+        if ambiguous {
+            // Count the samples after the held ones: a real window behind
+            // an empty-flagged one gets some before the next marker.
+            self.ambiguous_samples = Some(0);
         }
         Step::Done
     }
@@ -754,6 +808,7 @@ impl Parser {
     }
 
     fn finish_window(&mut self) {
+        self.ambiguous_samples = None;
         if let Some(w) = self.open.take() {
             if !w.dropped {
                 self.tx_out(w.start_ns, self.bits, self.truncated);
@@ -773,6 +828,9 @@ impl Parser {
         if !s.cs {
             self.counters.idle_samples += 1;
             return;
+        }
+        if let Some(n) = &mut self.ambiguous_samples {
+            *n = n.saturating_add(1);
         }
         match self.open {
             Some(Window { dropped: false, .. }) => {}

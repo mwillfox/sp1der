@@ -16,12 +16,15 @@
 //!   [`Streams::recover`], which drops everything unread (and restarts the
 //!   streams while capturing), and resyncs the parser. Nothing is left to
 //!   trip over the same loss again.
-//! - **Caught up means settled.** When the streams run dry, the pump takes
-//!   a [`SettlePoint`] so the parser can close windows and emit clockless
-//!   ones without waiting for a marker (see [`crate::parser`]).
+//! - **Caught up means settled.** When the streams run dry, between
+//!   windows, the pump takes a [`SettlePoint`] so the parser can close
+//!   windows and emit clockless ones without waiting for a marker (see
+//!   [`crate::parser`]). It never asks for one while the open window's
+//!   deassert has not arrived.
 //!
 //! The pump does no I/O and never waits: the caller sends what it returns,
-//! and checks its own deadlines between calls.
+//! and checks its own deadlines between calls. One call runs at most
+//! [`STEPS_PER_CALL`] parser steps before it returns [`Drain::Yield`].
 
 use crate::parser::{CsEvent, Out, Parser, Poll, SettlePoint};
 
@@ -58,13 +61,25 @@ pub trait Streams {
     /// Whether events are waiting (or missing).
     fn events_waiting(&self) -> bool;
 
+    /// Whether the newest waiting event is a deassert, `None` if no event
+    /// is waiting.
+    fn newest_is_deassert(&self) -> Option<bool>;
+
+    /// Whether unread words or events are left.
+    fn has_unread(&self) -> bool;
+
     /// Called when caught up: a loss that has happened anywhere in the
     /// streams and was not reported yet.
     fn check_loss(&mut self) -> Option<Loss>;
 
-    /// Called when caught up: flush the sampler and describe both streams
-    /// at that moment, or `None` if the sampler was busy (no settle point
-    /// this time).
+    /// Called when caught up, with a window or events pending: flush the
+    /// sampler and describe both streams at that moment, or `None` if that
+    /// is not safe or not exact this time. It must return `None` if:
+    /// - a CS window is in progress (a flush could cost the sampler an
+    ///   edge);
+    /// - the sampler took a sample between its two flushes;
+    /// - an event arrived while it ran (the event count would be short of
+    ///   a sample the flush caught).
     fn settle_point(&mut self) -> Option<SettlePoint>;
 
     /// After a loss: drop everything unread and, while the capture runs,
@@ -72,6 +87,12 @@ pub trait Streams {
     /// [`Parser::resync`], in nanoseconds since the capture started.
     fn recover(&mut self) -> u64;
 }
+
+/// Parser steps (polls) [`Pump::next`] runs before it returns
+/// [`Drain::Yield`]. A step parses at most one word (8 nibbles), moves up to
+/// 4 events or applies one settle step, so 256 steps take well under a
+/// millisecond on the RP2350.
+pub const STEPS_PER_CALL: u32 = 256;
 
 /// What [`Pump::next`] produced.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,6 +102,9 @@ pub enum Drain {
     /// Data was lost here: send an overflow record. The streams have
     /// already been recovered and the parser resynced.
     Loss(Loss),
+    /// [`STEPS_PER_CALL`] steps ran without anything to send: check the
+    /// clock, then call again.
+    Yield,
     /// Everything available has been parsed.
     CaughtUp,
 }
@@ -99,10 +123,11 @@ impl Pump {
         Pump { settled: false }
     }
 
-    /// Run the parser until it has something to send, data was lost, or
-    /// everything available has been parsed.
+    /// Run the parser until it has something to send, data was lost,
+    /// everything available has been parsed, or [`STEPS_PER_CALL`] steps
+    /// ran.
     pub fn next(&mut self, parser: &mut Parser, s: &mut impl Streams) -> Drain {
-        loop {
+        for _ in 0..STEPS_PER_CALL {
             match parser.poll() {
                 Poll::Out(out) => return Drain::Out(out),
                 Poll::NeedEvent => {
@@ -118,9 +143,7 @@ impl Pump {
                         if let Some(loss) = s.check_loss() {
                             return self.lose(parser, s, loss);
                         }
-                        if core::mem::take(&mut self.settled)
-                            || !(parser.wants_settle() || s.events_waiting())
-                        {
+                        if core::mem::take(&mut self.settled) || !wants_settle(parser, s) {
                             return Drain::CaughtUp;
                         }
                         match s.settle_point() {
@@ -134,14 +157,19 @@ impl Pump {
                 },
             }
         }
+        Drain::Yield
     }
 
     /// Give up on everything unread (the time budget ran out once the
-    /// capture stopped). Returns the loss to report, once.
-    pub fn abandon(&mut self, parser: &mut Parser, s: &mut impl Streams) -> Loss {
+    /// capture stopped). Returns the loss to report, once, or `None` if
+    /// nothing was left unread.
+    pub fn abandon(&mut self, parser: &mut Parser, s: &mut impl Streams) -> Option<Loss> {
+        if !parser.has_unread() && !s.has_unread() {
+            return None;
+        }
         match self.lose(parser, s, Loss::Unread) {
-            Drain::Loss(loss) => loss,
-            _ => Loss::Unread,
+            Drain::Loss(loss) => Some(loss),
+            _ => None,
         }
     }
 
@@ -151,6 +179,22 @@ impl Pump {
         self.settled = false;
         Drain::Loss(loss)
     }
+}
+
+/// Whether to take a settle point now. Something must be pending (an open
+/// window or events), and an open window must have ended: the newest event
+/// anywhere is a deassert. A flush during a window would steal sampler
+/// cycles mid-burst and gain nothing, since the window cannot close yet.
+fn wants_settle(parser: &Parser, s: &impl Streams) -> bool {
+    if !(parser.wants_settle() || s.events_waiting()) {
+        return false;
+    }
+    if !parser.window_open() {
+        return true;
+    }
+    s.newest_is_deassert()
+        .or(parser.newest_is_deassert())
+        .unwrap_or(false)
 }
 
 /// Hand the parser events until it is full. If there is none, say so; if
@@ -218,6 +262,13 @@ mod tests {
         word_gap: Option<(usize, Loss)>,
         stopped: bool,
         recoveries: u32,
+        /// Settle points asked for.
+        settle_calls: u32,
+        /// Bus activity that happens while a settle point is being taken,
+        /// between the event count and the first flush.
+        during_settle: Option<fn(&mut Sim)>,
+        /// Each window's start and bytes, to check every transaction.
+        expected: Vec<(u64, Vec<u8, 16>, Vec<u8, 16>), 256>,
     }
 
     impl Sim {
@@ -239,6 +290,9 @@ mod tests {
                 word_gap: None,
                 stopped: false,
                 recoveries: 0,
+                settle_calls: 0,
+                during_settle: None,
+                expected: Vec::new(),
             }
         }
 
@@ -293,19 +347,34 @@ mod tests {
             });
         }
 
-        fn assert(&mut self) {
+        /// CS asserts. Returns the time of the assert edge.
+        fn assert(&mut self) -> u64 {
             self.ticks += 5;
+            let at = self.now_ns();
             self.cs = true;
             self.event(false, false);
             self.flag = true;
+            at
         }
 
         fn deassert(&mut self) {
+            let empty = self.flag;
+            self.deassert_flagged(empty);
+        }
+
+        /// A deassert whose empty bit is `empty`, whatever the flag says.
+        fn deassert_flagged(&mut self, empty: bool) {
             self.ticks += 5;
             self.cs = false;
-            let empty = core::mem::take(&mut self.flag);
+            self.flag = false;
             self.event(true, empty);
             self.ticks += 50;
+        }
+
+        fn expect(&mut self, start_ns: u64, out: &[u8], inp: &[u8]) {
+            let o = Vec::from_slice(out).unwrap();
+            let i = Vec::from_slice(inp).unwrap();
+            self.expected.push((start_ns, o, i)).unwrap();
         }
 
         fn bits(&mut self, out: &[u8], inp: &[u8]) {
@@ -317,15 +386,29 @@ mod tests {
         }
 
         fn window(&mut self, out: &[u8], inp: &[u8]) {
-            self.assert();
+            let start = self.assert();
             self.bits(out, inp);
             self.deassert();
+            self.expect(start, out, inp);
         }
 
         fn one_edge(&mut self, dout: bool, din: bool) {
-            self.assert();
+            let start = self.assert();
             self.sample(dout, din);
             self.deassert();
+            self.expect(start, &[u8::from(dout) << 7], &[u8::from(din) << 7]);
+        }
+
+        /// A window with two clock edges whose deassert beats the sampler
+        /// clearing the window flag: the watcher flags it empty, though
+        /// the sampler marked it.
+        fn two_edges_racing_deassert(&mut self, out: u8, inp: u8) {
+            let start = self.assert();
+            for bit in 0..2 {
+                self.sample(exi::wire_bit(out, bit), exi::wire_bit(inp, bit));
+            }
+            self.deassert_flagged(true);
+            self.expect(start, &[out & 0xC0], &[inp & 0xC0]);
         }
 
         fn clockless(&mut self) {
@@ -378,6 +461,17 @@ mod tests {
             self.tail < self.events.len() || self.event_gap.is_some()
         }
 
+        fn newest_is_deassert(&self) -> Option<bool> {
+            let end = self.event_gap.map_or(self.events.len(), |(at, _)| at);
+            self.events[self.tail.min(end)..end]
+                .last()
+                .map(|e| e.deassert)
+        }
+
+        fn has_unread(&self) -> bool {
+            self.reader < self.words.len() || self.tail < self.events.len()
+        }
+
         fn check_loss(&mut self) -> Option<Loss> {
             self.event_gap
                 .map(|(_, l)| l)
@@ -385,10 +479,24 @@ mod tests {
         }
 
         fn settle_point(&mut self) -> Option<SettlePoint> {
+            // As the firmware does it.
+            self.settle_calls += 1;
+            let end = self.event_gap.map_or(self.events.len(), |(at, _)| at);
+            let count = self.events.len();
+            if let Some(activity) = self.during_settle.take() {
+                activity(self);
+            }
+            // Never flush during a CS window.
+            if self.cs && !self.stopped {
+                return None;
+            }
             // Two `push noblock`s: the partial ISR, then an empty one.
             self.push_isr();
             self.push_isr();
-            let end = self.event_gap.map_or(self.events.len(), |(at, _)| at);
+            // An event that arrived meanwhile may go with a flushed sample.
+            if self.events.len() != count {
+                return None;
+            }
             Some(SettlePoint {
                 events: (end - self.tail) as u32,
                 words: (self.words.len() - self.reader) as u32,
@@ -471,6 +579,7 @@ mod tests {
             for _ in 0..100_000 {
                 match self.pump.next(&mut self.parser, &mut self.sim) {
                     Drain::CaughtUp => return,
+                    Drain::Yield => {}
                     Drain::Loss(l) => self.recs.push(Rec::Loss(l)).unwrap(),
                     Drain::Out(out) => self.record(out),
                 }
@@ -483,6 +592,24 @@ mod tests {
                 Rec::Tx { out, inp, .. } => Some((out.as_slice(), inp.as_slice())),
                 _ => None,
             })
+        }
+
+        /// Every transaction with data carries the bytes of the window that
+        /// started at its timestamp: nothing went out one window off.
+        fn assert_txs_true(&self) {
+            for r in &self.recs {
+                let Rec::Tx { ts, out, inp } = r else {
+                    continue;
+                };
+                if out.is_empty() {
+                    continue;
+                }
+                let want = self.sim.expected.iter().find(|(start, ..)| start == ts);
+                let Some((_, o, i)) = want else {
+                    panic!("{r:?} has no window at its timestamp");
+                };
+                assert_eq!((out, inp), (o, i), "{r:?}");
+            }
         }
 
         fn losses(&self) -> usize {
@@ -560,6 +687,29 @@ mod tests {
     }
 
     #[test]
+    fn no_settle_point_while_the_open_window_has_not_ended() {
+        // A flush steals a sampler cycle, so the pump must not ask for one
+        // in the middle of a window's burst.
+        let mut b = Bench::new();
+        b.sim.assert();
+        b.sim.bits(&[0xA5, 0x5A, 0x0F], &[0x11, 0x22, 0x33]);
+        b.drain(); // the window is open: its marker has been parsed
+        assert!(b.parser.window_open());
+        assert_eq!(b.sim.settle_calls, 0);
+        b.sim.bits(&[0xF0], &[0x44]);
+        b.drain();
+        assert_eq!(b.sim.settle_calls, 0);
+        b.sim.deassert();
+        b.drain();
+        assert_eq!(b.sim.settle_calls, 1);
+        let got: std::vec::Vec<_> = b.txs().collect();
+        assert_eq!(
+            got,
+            [tx(&[0xA5, 0x5A, 0x0F, 0xF0], &[0x11, 0x22, 0x33, 0x44])]
+        );
+    }
+
+    #[test]
     fn a_full_event_queue_is_reported_before_any_later_record() {
         for why in [Loss::EventQueue, Loss::FifoStall] {
             let mut b = Bench::new();
@@ -628,7 +778,10 @@ mod tests {
                 b.record(out);
             }
         }
-        let loss = b.pump.abandon(&mut b.parser, &mut b.sim);
+        let loss = b
+            .pump
+            .abandon(&mut b.parser, &mut b.sim)
+            .expect("data was left");
         b.recs.push(Rec::Loss(loss)).unwrap();
         b.drain();
         b.parser.finish();
@@ -763,5 +916,87 @@ mod tests {
             )
         );
         assert_eq!(b.losses(), 1);
+    }
+
+    #[test]
+    fn a_deassert_racing_the_flag_is_a_desync_not_a_shift() {
+        // A two-edge window whose deassert beats the sampler clearing the
+        // window flag: flagged empty, yet it has its own marker. Without
+        // the check every later window would go out one window off.
+        for lagging in [true, false] {
+            let mut b = Bench::new();
+            b.sim.window(&[0xA5], &[0x5A]);
+            b.drain();
+            b.sim.two_edges_racing_deassert(0xC0, 0x40);
+            if !lagging {
+                b.drain();
+            }
+            b.sim.window(&[0x11], &[0x22]);
+            b.sim.window(&[0x33], &[0x44]);
+            b.sim.window(&[0x55], &[0x66]);
+            b.drain();
+            b.assert_txs_true();
+            assert!(b.recs.contains(&Rec::Loss(Loss::Desync)), "{lagging}");
+            // After the restart, capture carries on.
+            b.sim.window(&[0x77], &[0x88]);
+            b.drain();
+            assert_eq!(b.txs().last(), Some(tx(&[0x77], &[0x88])));
+            b.assert_txs_true();
+        }
+    }
+
+    #[test]
+    fn an_event_during_a_settle_point_cancels_it() {
+        // A single-edge window starts and ends between the event count and
+        // the flush: its sample is flushed, its events are not counted.
+        // Settling then would give its bit to the clockless window before.
+        let mut b = Bench::new();
+        b.sim.window(&[0xA5], &[0x5A]);
+        b.drain();
+        b.sim.clockless();
+        b.sim.during_settle = Some(|s: &mut Sim| s.one_edge(true, false));
+        b.drain();
+        b.drain();
+        b.sim.window(&[0x42], &[0x24]);
+        b.drain();
+        b.assert_txs_true();
+        assert!(b.losses() <= 1);
+        assert_eq!(b.txs().next(), Some(tx(&[0xA5], &[0x5A])));
+    }
+
+    #[test]
+    fn a_long_backlog_yields_between_steps() {
+        // Long runs of other devices' traffic (clock edges with CS
+        // deasserted) give the parser many words and nothing to send.
+        let mut b = Bench::new();
+        for _ in 0..4096 {
+            b.sim.sample(true, false);
+        }
+        for n in 0..100u8 {
+            b.sim.window(&[n, n ^ 0xFF], &[!n, n]);
+        }
+        let mut yields = 0;
+        loop {
+            match b.pump.next(&mut b.parser, &mut b.sim) {
+                Drain::CaughtUp => break,
+                Drain::Yield => yields += 1,
+                Drain::Loss(l) => b.recs.push(Rec::Loss(l)).unwrap(),
+                Drain::Out(out) => b.record(out),
+            }
+        }
+        assert!(yields > 0);
+        assert_eq!(b.txs().count(), 100);
+        assert_eq!(b.losses(), 0);
+        b.assert_txs_true();
+    }
+
+    #[test]
+    fn abandon_with_nothing_unread_reports_nothing() {
+        let mut b = Bench::new();
+        b.sim.stopped = true;
+        b.sim.window(&[0xA5], &[0x5A]);
+        b.drain();
+        assert_eq!(b.pump.abandon(&mut b.parser, &mut b.sim), None);
+        assert_eq!(b.sim.recoveries, 0);
     }
 }

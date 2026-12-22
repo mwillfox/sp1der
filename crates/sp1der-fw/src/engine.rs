@@ -3,31 +3,40 @@
 //! **Bounded waits (hard rule 6).** The capture loop wakes every [`POLL`]
 //! and runs one drain pass, which ends at [`DRAIN_BUDGET`] or the capture's
 //! deadline, whichever is first. The pass checks the clock and the abort
-//! flag after every send and every 64 parser steps, so it overruns its end
-//! by at most one send (and 64 steps, well under a millisecond). One send
-//! is one record or message, and stops at its first failed frame:
+//! flag every time [`Pump::next`] returns: after every send, and at least
+//! every `sp1der_capture::stream::STEPS_PER_CALL` (256) parser steps, an
+//! estimated fraction of a millisecond with no await (M1 measures it). So a
+//! pass overruns its end by at most one send. One send is one message, or
+//! one record with all its parts, and takes at most `usb::WRITE_TIMEOUT`
+//! (250 ms) in all:
 //!
-//! - **Host reading:** a frame leaves in about 2 ms or less (a full 2 KiB
-//!   frame at USB full speed), so a pass lasts about 5 to 7 ms.
-//! - **Host stopped reading:** the first frame to time out costs
-//!   `usb::WRITE_TIMEOUT` (250 ms) and marks the link stalled. From then on
-//!   a send is dropped at once and counted as overflow, except for one
-//!   probe of at most `usb::PROBE_TIMEOUT` (2 ms) every
-//!   `usb::PROBE_INTERVAL` (10 ms). So a pass lasts at most 5 ms + 250 ms
-//!   once, then at most about 7 ms, for as long as the host stalls. The
-//!   parser keeps up meanwhile, so the ring does not overrun.
+//! - **Host reading:** a full 2 KiB frame leaves in about 2 ms at USB full
+//!   speed, and the largest record (two 16 KiB directions, 17 frames) in
+//!   about 30 ms. So a pass lasts 5 ms plus at most one send: a few ms
+//!   usually, about 35 ms with the largest record.
+//! - **Host stopped reading:** the first send to time out costs up to
+//!   250 ms and marks the link stalled. From then on capture data is
+//!   dropped at once and counted as overflow, except for one probe of at
+//!   most `usb::PROBE_TIMEOUT` (2 ms) every `usb::PROBE_INTERVAL` (10 ms).
+//!   So later passes last at most about 7 ms. The one-off messages
+//!   (`Triggered`, `Finished`) are still tried, with up to 250 ms each.
+//!   Parsing goes on while frames are dropped; the ring overruns only if
+//!   the parser itself falls behind the bus.
 //!
 //! The final drain after the capture stops runs the same way with
 //! [`FINAL_DRAIN_BUDGET`]: at most 2 s plus one send.
 //!
 //! **Abort.** The command task's `Ack` needs the sender lock. The engine
 //! steps aside between sends when the command task waits for it
-//! (`usb::lock_for_engine`), so an `Abort` waits for at most one frame
-//! write, and the pass ends right after its next send.
+//! (`usb::lock_for_engine`), so the `Ack` waits for the engine's current
+//! send at most: up to 250 ms, about 30 ms for the largest record with the
+//! host reading, 2 ms or less while the link is stalled. The pass ends at
+//! the next return from the pump after the abort.
 //!
 //! **Loss.** Every loss comes from [`Pump`], in stream order, before any
 //! record it affects, and once (see `sp1der_capture::stream`). The engine
-//! sends one overflow record for each.
+//! sends one overflow record for each. `overflows` in `Status` and
+//! `Finished` counts those records and every frame the device dropped.
 
 use core::sync::atomic::Ordering::Relaxed;
 
@@ -45,13 +54,13 @@ use crate::capture::Capture;
 use crate::pins::CaptureInputs;
 use crate::selftest::{self, Generator};
 use crate::state::{self, ABORT, Command};
-use crate::usb::{SharedTx, lock_for_engine};
+use crate::usb::{SharedTx, Urgency, lock_for_engine};
 
 /// How often the capture loop wakes to drain the ring and the events.
 const POLL: Duration = Duration::from_micros(100);
 
-/// Time budget of a drain pass, checked after every send and every 64
-/// parser steps (see the module docs for the real bound).
+/// Time budget of a drain pass, checked every time the pump returns
+/// (see the module docs for the real bound).
 const DRAIN_BUDGET: Duration = Duration::from_millis(5);
 
 /// After the capture stops, the budget for sending what is left in the
@@ -234,6 +243,8 @@ impl Engine {
             }
         }
         let start_ns = state::device_time_ns(started);
+        // A stall from an earlier capture does not carry over.
+        lock_for_engine(self.tx).await.reset_link();
         let mut cx = Cx {
             limits: run.limits,
             ..Cx::default()
@@ -334,8 +345,9 @@ impl Engine {
         // does not cut the final drain short.
         self.capture.stop();
         let end = Instant::now() + FINAL_DRAIN_BUDGET;
-        if self.drain(&mut cx, end).await != Drained::CaughtUp {
-            let loss = self.pump.abandon(self.parser, &mut self.capture);
+        if self.drain(&mut cx, end).await != Drained::CaughtUp
+            && let Some(loss) = self.pump.abandon(self.parser, &mut self.capture)
+        {
             self.report_loss(&mut cx, loss).await;
         }
         self.parser.finish();
@@ -355,31 +367,25 @@ impl Engine {
 
     /// Run sampler words and events through the parser and send what it
     /// produces and every loss, until caught up (and settled), `end` or an
-    /// abort. The clock and the abort flag are checked after every send
-    /// and every 64 parser steps.
+    /// abort. The clock and the abort flag are checked after every return
+    /// from the pump: every send, and at least every
+    /// `stream::STEPS_PER_CALL` parser steps.
     async fn drain(&mut self, cx: &mut Cx, end: Instant) -> Drained {
-        let mut steps = 0u32;
         loop {
-            let sent = match self.pump.next(self.parser, &mut self.capture) {
+            match self.pump.next(self.parser, &mut self.capture) {
                 Drain::CaughtUp => return Drained::CaughtUp,
-                Drain::Loss(loss) => {
-                    self.report_loss(cx, loss).await;
-                    true
-                }
+                Drain::Loss(loss) => self.report_loss(cx, loss).await,
                 Drain::Out(out) => self.send(cx, out).await,
-            };
-            // Checking the clock costs a timer read; 64 steps are well
-            // under a millisecond.
-            steps = steps.wrapping_add(1);
-            if (sent || steps.is_multiple_of(64)) && (ABORT.signaled() || Instant::now() >= end) {
+                Drain::Yield => {}
+            }
+            if ABORT.signaled() || Instant::now() >= end {
                 return Drained::Early;
             }
         }
     }
 
-    /// Send what the parser produced. Returns whether anything was sent
-    /// (or dropped by the sender).
-    async fn send(&mut self, cx: &mut Cx, out: Out) -> bool {
+    /// Send what the parser produced.
+    async fn send(&mut self, cx: &mut Cx, out: Out) {
         match out {
             Out::Triggered(t) => {
                 let at = state::device_time_ns(self.capture.started()) + t;
@@ -399,7 +405,7 @@ impl Engine {
             Out::Transaction(header) => {
                 // Past a limit, further transactions are not recorded.
                 if cx.limit_reached() {
-                    return false;
+                    return;
                 }
                 let ok = lock_for_engine(self.tx)
                     .await
@@ -413,12 +419,18 @@ impl Engine {
                 state::TRANSACTIONS.store(cx.transactions, Relaxed);
             }
         }
-        true
     }
 
-    /// Send a message; a frame the host did not take counts as an overflow.
+    /// Send a one-off message (`Armed`, `Triggered`, `Finished`). It is
+    /// tried even on a stalled link (`Urgency::Urgent`), within
+    /// `usb::WRITE_TIMEOUT`; a frame the host did not take counts as an
+    /// overflow.
     async fn send_msg(&mut self, cx: &mut Cx, msg: &DeviceMessage<'_>) {
-        if !lock_for_engine(self.tx).await.send(msg).await {
+        if !lock_for_engine(self.tx)
+            .await
+            .send(msg, Urgency::Urgent)
+            .await
+        {
             cx.count_overflow();
         }
     }
