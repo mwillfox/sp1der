@@ -25,6 +25,9 @@
 //! This works whatever the stack was doing when the fault hit, because no
 //! instruction before the switch reads or writes memory through SP. The
 //! cleanup needs well under 256 bytes; [`FAULT_STACK`] has 1 KiB.
+//!
+//! `DefaultHandler`, where every other exception and every interrupt
+//! without its own handler goes, is the same entry.
 
 use core::panic::PanicInfo;
 
@@ -96,6 +99,12 @@ core::arch::global_asm!(
     "    bl {cleanup}",
     "    udf #0",
     ".size HardFault, . - HardFault",
+    // Every exception and interrupt without a handler of its own (NMI,
+    // MemManage, BusFault, UsageFault, SecureFault, an unbound interrupt)
+    // goes to cortex-m-rt's `DefaultHandler`. Make that the same entry, so
+    // any of them also releases the generator pins.
+    ".global DefaultHandler",
+    ".thumb_set DefaultHandler, HardFault",
     stack = sym FAULT_STACK,
     size = const FAULT_STACK_BYTES,
     cleanup = sym fault_cleanup,
