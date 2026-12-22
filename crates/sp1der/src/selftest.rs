@@ -33,7 +33,13 @@ pub const EXIT_UNCONFIRMED: u8 = 5;
 /// Default generator clocks: every nominal EXI speed up to the real
 /// maximum, about 27 MHz (decision 21; the "32 MHz" setting runs at about
 /// 27 MHz).
-const DEFAULT_CLOCKS: &str = "1MHz,2MHz,4MHz,8MHz,16MHz,27MHz";
+///
+/// 25 MHz comes before 27 MHz because at 150 MHz its generator divider is
+/// a whole number (3). At 27 MHz the divider is 2.78: the PIO dithers it,
+/// and some CLK low phases last only 2 system clocks, which a console's
+/// clean clock never produces. So a 27 MHz FAIL with a 25 MHz PASS points
+/// at the generator's dither first, not at the sampler.
+const DEFAULT_CLOCKS: &str = "1MHz,2MHz,4MHz,8MHz,16MHz,25MHz,27MHz";
 
 /// Most clocks in one run.
 const MAX_CLOCKS: usize = 16;
@@ -101,7 +107,9 @@ pub struct SelfTestArgs {
 
     /// Generator clocks to test, comma-separated (e.g. 1MHz,16MHz). The
     /// default is every nominal EXI speed up to the real maximum of about
-    /// 27 MHz.
+    /// 27 MHz, with 25 MHz before it. At 27 MHz the generator's clock
+    /// divider is fractional and the PIO dithers it, so check a 27 MHz FAIL
+    /// against 25 MHz before treating it as a sampler limit.
     #[arg(long, default_value = DEFAULT_CLOCKS, value_parser = parse_clocks)]
     clock: Clocks,
 
@@ -282,6 +290,26 @@ fn expected_duration(transactions: u32, clock_hz: u32) -> Duration {
         + Duration::from_nanos(bits.saturating_mul(1_000_000_000) / u64::from(clock_hz.max(1)))
 }
 
+/// A note for a failed clock whose generator divider is fractional: the
+/// generator state machine runs two cycles per bit, so its divider is
+/// `sys / (2 x clock)`. A fractional divider is dithered by the PIO, so
+/// some CLK phases are a system clock shorter than others, which a
+/// console's clock never does. Such a FAIL is checked against an
+/// integer-divider clock before it is taken as a sampler limit.
+fn dither_note(sys_hz: u32, clock_hz: u32) -> Option<String> {
+    let div2 = 2 * u64::from(clock_hz);
+    if sys_hz == 0 || clock_hz == 0 || u64::from(sys_hz).is_multiple_of(div2) {
+        return None;
+    }
+    let hundredths = u64::from(sys_hz) * 100 / div2;
+    Some(format!(
+        "the generator's clock divider is fractional here ({}.{:02} at {} system clock), so the generator's CLK dithers; check against a clock with a whole divider (e.g. 25MHz at 150MHz) before treating this as a sampler limit",
+        hundredths / 100,
+        hundredths % 100,
+        hz_text(sys_hz)
+    ))
+}
+
 /// The outcome of one clock.
 enum Outcome {
     Done(CaptureEnd, Comparison),
@@ -435,6 +463,9 @@ fn selftest(args: &SelfTestArgs) -> io::Result<ExitCode> {
                 if report(&mut out, clock_hz, &end, &c, dev.damage_notes())? {
                     passed += 1;
                 } else {
+                    if let Some(note) = dither_note(dev.sys_clock_hz(), clock_hz) {
+                        writeln!(out, "  note: {note}")?;
+                    }
                     failed.push(hz_text(clock_hz));
                 }
             }
@@ -602,11 +633,23 @@ mod tests {
     }
 
     #[test]
+    fn dither_is_noted_only_for_fractional_dividers() {
+        let note = dither_note(150_000_000, 27_000_000).unwrap();
+        assert!(
+            note.contains("fractional here (2.77 at 150MHz system clock)"),
+            "{note}"
+        );
+        assert_eq!(dither_note(150_000_000, 25_000_000), None);
+        assert_eq!(dither_note(150_000_000, 1_000_000), None);
+        assert_eq!(dither_note(0, 1_000_000), None);
+    }
+
+    #[test]
     fn clock_lists() {
         assert_eq!(
             parse_clocks(DEFAULT_CLOCKS).unwrap().0,
             vec![
-                1_000_000, 2_000_000, 4_000_000, 8_000_000, 16_000_000, 27_000_000
+                1_000_000, 2_000_000, 4_000_000, 8_000_000, 16_000_000, 25_000_000, 27_000_000
             ]
         );
         assert!(parse_clocks("").is_err());
