@@ -1503,6 +1503,18 @@ fn send_record_frames_matches_send_record() {
         .unwrap();
         assert_eq!(got, expect);
         assert_eq!(seq2, seq);
+        // RecordFrames produces the same frames one call at a time.
+        let mut stepped = Vec::new();
+        let mut seq3 = 65_534u16;
+        let mut frames = RecordFrames::new(&record).unwrap();
+        while let Some(n) = frames.next_frame(&mut seq3, &mut buf).unwrap() {
+            stepped.extend_from_slice(&buf[..n]);
+        }
+        assert_eq!(stepped, expect);
+        assert_eq!(seq3, seq);
+        // Once done, it stays done and leaves `seq` alone.
+        assert_eq!(frames.next_frame(&mut seq3, &mut buf), Ok(None));
+        assert_eq!(seq3, seq);
     }
     // Records over the limit are refused by both.
     let big = vec![0u8; MAX_RECORD_BODY];
@@ -1526,4 +1538,5 @@ fn send_record_frames_matches_send_record() {
         )
         .is_err()
     );
+    assert!(RecordFrames::new(&too_big).is_err());
 }

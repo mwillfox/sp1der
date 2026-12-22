@@ -531,32 +531,86 @@ impl Message for PartOf<'_, '_> {
 ///
 /// This is [`send_record`] for the firmware: it uses no buffer besides
 /// `buf`, so a send costs one frame buffer of stack or static memory.
+/// A sender that must wait between frames (an async USB write, for
+/// example) uses [`RecordFrames`], which produces the same frames one call
+/// at a time.
 pub fn send_record_frames<E: From<EncodeError>>(
     record: &RecordRef<'_>,
     seq: &mut u16,
     buf: &mut [u8; MAX_FRAME_LEN],
     mut send: impl FnMut(&[u8]) -> Result<(), E>,
 ) -> Result<(), E> {
-    let prefix = check_record_len(record)?;
-    let total = record.body_len();
-    if total <= MAX_RECORD_BODY_IN_MESSAGE {
-        let n = encode_frame_in_place(*seq, &DeviceMessage::Record(*record), buf)?;
-        *seq = seq.wrapping_add(1);
-        return send(&buf[..n]);
-    }
-    let mut offset = 0usize;
-    while offset < total {
-        let part = PartOf {
-            record,
-            prefix,
-            offset,
-        };
-        let n = encode_frame_in_place(*seq, &part, buf)?;
-        *seq = seq.wrapping_add(1);
+    let mut frames = RecordFrames::new(record)?;
+    while let Some(n) = frames.next_frame(seq, buf)? {
         send(&buf[..n])?;
-        offset += MAX_PART_CHUNK.min(total - offset);
     }
     Ok(())
+}
+
+/// The frames of one record, encoded one at a time into a caller's buffer:
+/// [`send_record_frames`] for senders that cannot send from inside a
+/// callback, such as async firmware tasks.
+///
+/// ```
+/// use sp1der_proto::*;
+///
+/// let record = RecordRef::Overflow(OverflowRecord { timestamp_ns: 5, lost: 0 });
+/// let mut frames = RecordFrames::new(&record).unwrap();
+/// let mut buf = [0u8; MAX_FRAME_LEN];
+/// let mut seq = 0u16;
+/// while let Some(n) = frames.next_frame(&mut seq, &mut buf).unwrap() {
+///     let _frame = &buf[..n]; // write it out, awaiting as needed
+/// }
+/// assert_eq!(seq, 1);
+/// ```
+#[derive(Debug, Clone)]
+pub struct RecordFrames<'r, 'a> {
+    record: &'r RecordRef<'a>,
+    prefix: RecordPrefix,
+    /// Body offset of the next part; `None` once every frame was produced.
+    offset: Option<usize>,
+}
+
+impl<'r, 'a> RecordFrames<'r, 'a> {
+    /// Prepare to send `record`. Records over [`MAX_RECORD_BODY`] are
+    /// refused here, before any frame is produced.
+    pub fn new(record: &'r RecordRef<'a>) -> Result<Self, EncodeError> {
+        let prefix = check_record_len(record)?;
+        Ok(RecordFrames {
+            record,
+            prefix,
+            offset: Some(0),
+        })
+    }
+
+    /// Encode the next frame into `buf` with sequence number `*seq`, and
+    /// advance `*seq`. Returns the number of bytes to send (delimiter
+    /// included), or `None` when the record is complete.
+    pub fn next_frame(
+        &mut self,
+        seq: &mut u16,
+        buf: &mut [u8; MAX_FRAME_LEN],
+    ) -> Result<Option<usize>, EncodeError> {
+        let Some(offset) = self.offset else {
+            return Ok(None);
+        };
+        let total = self.record.body_len();
+        let n = if total <= MAX_RECORD_BODY_IN_MESSAGE {
+            self.offset = None;
+            encode_frame_in_place(*seq, &DeviceMessage::Record(*self.record), buf)?
+        } else {
+            let part = PartOf {
+                record: self.record,
+                prefix: self.prefix,
+                offset,
+            };
+            let next = offset + MAX_PART_CHUNK.min(total - offset);
+            self.offset = (next < total).then_some(next);
+            encode_frame_in_place(*seq, &part, buf)?
+        };
+        *seq = seq.wrapping_add(1);
+        Ok(Some(n))
+    }
 }
 
 /// What a [`RecordAssembler`] did with a part.

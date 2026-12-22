@@ -1,0 +1,53 @@
+# Analyzer firmware for the RP2350 on a Raspberry Pi Pico 2.
+#
+# This is its own Cargo workspace, excluded from the root one (decision 13 in
+# docs/decisions.md): build it from this directory. `.cargo/config.toml` sets
+# the thumbv8m.main-none-eabihf target.
+[workspace]
+
+[package]
+name = "sp1der-fw"
+description = "SP1der analyzer firmware (RP2350, embassy-rp)"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+repository = "https://github.com/mwillfox/sp1der"
+publish = false
+
+[[bin]]
+name = "sp1der-fw"
+test = false
+bench = false
+
+[dependencies]
+sp1der-proto = { path = "../sp1der-proto" }
+sp1der-capture = { path = "../sp1der-capture", features = ["defmt"] }
+
+# Pre-1.0 embassy crates are pinned to exact versions (AGENTS.md, Conventions).
+# embassy-rp 0.10.0 has embassy#6015 (an executor stall when several `Pio`
+# instances are dropped after `main` returns); `main` never returns here.
+embassy-rp = { version = "=0.10.0", features = ["rp235xa", "defmt", "time-driver", "critical-section-impl", "unstable-pac", "binary-info"] }
+embassy-executor = { version = "=0.10.0", features = ["platform-cortex-m", "executor-thread", "defmt"] }
+embassy-usb = { version = "=0.6.0", default-features = false, features = ["defmt"] }
+embassy-time = { version = "=0.5.1", features = ["defmt", "defmt-timestamp-uptime"] }
+embassy-sync = { version = "=0.8.0", features = ["defmt"] }
+embassy-futures = "=0.1.2"
+
+cortex-m = { version = "0.7.7", features = ["inline-asm"] }
+cortex-m-rt = "0.7.5"
+defmt = "1.0.1"
+defmt-rtt = "1.0.0"
+static_cell = "2.1.1"
+fixed = "1.28"
+
+[profile.dev]
+opt-level = "s"
+debug = 2
+
+[profile.release]
+opt-level = "s"
+debug = 2
+lto = "fat"
+codegen-units = 1
+incremental = false

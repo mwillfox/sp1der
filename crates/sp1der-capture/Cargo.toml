@@ -1,0 +1,23 @@
+[package]
+name = "sp1der-capture"
+description = "Hardware-independent half of the SP1der analyzer's capture: PIO programs, stream parser, EXI assumptions and self-test traffic (no_std)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[features]
+# defmt formatting for the firmware's logs.
+defmt = ["dep:defmt"]
+
+[dependencies]
+sp1der-proto.workspace = true
+heapless = "0.9"
+# The version embassy-rp 0.10 loads; keep the two in step.
+pio = "=0.3.0"
+defmt = { version = "1.0.1", optional = true }
+
+[lints]
+workspace = true

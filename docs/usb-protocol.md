@@ -25,7 +25,8 @@ The analyzer is one composite USB device with three functions:
 
 - CMSIS-DAP v2 is also a vendor-specific (`FF`) interface. Hosts find the capture interface by the full class, subclass and protocol triple (`usb::is_capture_interface`), never by interface number or by class alone. Its interface string never contains `CMSIS-DAP`, so probe-rs never mistakes it for a probe.
 - The protocol byte `01` identifies the framing below, not the protocol version. The version travels in every frame.
-- The capture interface is meant to be claimed through WebUSB as well as natively, so the firmware will add WebUSB and Microsoft OS 2.0 descriptors (Windows then binds WinUSB with no driver install). Those descriptors, and the USB vendor and product IDs, are not defined yet. They will be added to `sp1der_proto::usb` with the firmware (M1).
+- The capture interface is meant to be claimed through WebUSB as well as natively, so the firmware will add WebUSB and Microsoft OS 2.0 descriptors (Windows then binds WinUSB with no driver install). Those descriptors are not defined yet; they will be added to `sp1der_proto::usb` with the firmware (M1).
+- The USB vendor and product IDs (`VENDOR_ID`, `PRODUCT_ID`), manufacturer and product strings are in `sp1der_proto::usb`. The IDs are provisional: `1209`:`0001` is a [pid.codes](https://pid.codes) test ID, for development only, to be replaced by an allocated product ID before boards are distributed. Hosts may use them to list candidate devices, but still find the capture interface by its class triple.
 
 ## Transport
 
@@ -283,7 +284,7 @@ Limits of these checks:
 - The clock check stops once the generator runs, because the generator then drives CLK itself. A console powered on during the test is not detected by it.
 - Until the board senses SP1's 3.3 V (a hardware TODO for the board design, M3, which then sets `ConsolePowered`), the host must also get the operator to confirm the board is not in a console before every self-test, as an explicit operator action (hard rule 6).
 
-If the checks pass, the device arms a protocol capture with an immediate trigger, replies `Armed`, runs the generator, streams the captured records, and finishes with reason `SelfTestDone`. The host compares the records with the traffic it expects from the seed. The traffic pattern itself is defined with the firmware (M1).
+If the checks pass, the device arms a protocol capture with an immediate trigger, replies `Armed`, runs the generator, streams the captured records, and finishes with reason `SelfTestDone`. The host compares the records with the traffic it expects from the seed. The traffic pattern is defined in `sp1der_capture::pattern`, shared by firmware and host. It is provisional until M1.
 
 ### `0x05` SetPower
 
@@ -457,7 +458,7 @@ Rules:
 
 A host that sees a part that doesn't continue the record in progress (wrong record, wrong offset, or not the next `seq`), or another message in the middle of a record, drops the partial record and reports it as lost. `RecordAssembler` in `sp1der-proto` checks these rules.
 
-The device sends records with `send_record_frames`, which encodes each frame, parts included, straight into one `MAX_FRAME_LEN` buffer (`encode_frame_in_place`), so a send needs no other buffer. `send_record` and `encode_frame` do the same with temporary stack buffers, for hosts and tests.
+The device sends records with `send_record_frames`, which encodes each frame, parts included, straight into one `MAX_FRAME_LEN` buffer (`encode_frame_in_place`), so a send needs no other buffer. `RecordFrames` produces the same frames one call at a time, for a sender that must wait between frames (the firmware's async USB writes). Both refuse a record over `MAX_RECORD_BODY`. `send_record` and `encode_frame` do the same with temporary stack buffers, for hosts and tests.
 
 ## Capture records
 
