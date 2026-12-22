@@ -80,18 +80,15 @@ impl<const N: usize> EventQueue<N> {
     /// none, or the loss if the next event is past a gap.
     pub fn peek(&self) -> Result<Option<(u32, u32)>, Loss> {
         let tail = self.tail.load(Ordering::Relaxed);
-        match self.gap.load(Ordering::Acquire) {
-            NO_GAP => {}
-            why if self.gap_at.load(Ordering::Relaxed) == tail => {
-                return Err(if why == GAP_FULL {
-                    Loss::EventQueue
-                } else {
-                    Loss::FifoStall
-                });
-            }
-            _ => {}
+        // `head` before `gap`: the producer marks a gap before it pushes
+        // the event after it, so an event seen here has its gap seen too.
+        // (Loading `gap` first lets the producer mark and push in between,
+        // and the event past the gap would be returned.)
+        let head = self.head.load(Ordering::Acquire);
+        if let Some(loss) = self.gap_reached(tail) {
+            return Err(loss);
         }
-        if tail == self.head.load(Ordering::Acquire) {
+        if tail == head {
             return Ok(None);
         }
         let i = tail as usize % N;
@@ -99,6 +96,36 @@ impl<const N: usize> EventQueue<N> {
             self.words[i].load(Ordering::Relaxed),
             self.stamps[i].load(Ordering::Relaxed),
         )))
+    }
+
+    /// The loss, if the consumer is at the gap or past it. "Past" can only
+    /// happen if a gap was missed; it still reports, so no event after a
+    /// gap is ever returned.
+    fn gap_reached(&self, tail: u32) -> Option<Loss> {
+        let why = self.gap.load(Ordering::Acquire);
+        if why == NO_GAP {
+            return None;
+        }
+        let at = self.gap_at.load(Ordering::Relaxed);
+        if (at.wrapping_sub(tail) as i32) > 0 {
+            return None;
+        }
+        Some(if why == GAP_FULL {
+            Loss::EventQueue
+        } else {
+            Loss::FifoStall
+        })
+    }
+
+    /// Consumer: whether the newest waiting event (before any gap) is a
+    /// deassert, or `None` if no event is waiting.
+    pub fn newest_is_deassert(&self) -> Option<bool> {
+        let n = self.len();
+        if n == 0 {
+            return None;
+        }
+        let i = self.tail.load(Ordering::Relaxed).wrapping_add(n - 1) as usize % N;
+        Some(self.words[i].load(Ordering::Relaxed) & 1 != 0)
     }
 
     /// Consumer: drop the event [`EventQueue::peek`] returned.
@@ -110,14 +137,12 @@ impl<const N: usize> EventQueue<N> {
     /// Consumer: events waiting, not counting any past a gap.
     pub fn len(&self) -> u32 {
         let tail = self.tail.load(Ordering::Relaxed);
-        let mut head = self.head.load(Ordering::Acquire);
-        if self.gap.load(Ordering::Acquire) != NO_GAP {
-            let at = self.gap_at.load(Ordering::Relaxed);
-            if at.wrapping_sub(tail) < head.wrapping_sub(tail) {
-                head = at;
-            }
+        let waiting = self.head.load(Ordering::Acquire).wrapping_sub(tail);
+        if self.gap.load(Ordering::Acquire) == NO_GAP {
+            return waiting;
         }
-        head.wrapping_sub(tail)
+        let before_gap = self.gap_at.load(Ordering::Relaxed).wrapping_sub(tail) as i32;
+        waiting.min(before_gap.max(0) as u32)
     }
 
     /// Consumer: whether no event is waiting and there is no gap.
@@ -173,6 +198,42 @@ mod tests {
         q.clear();
         assert_eq!(q.peek(), Ok(None));
         assert!(q.is_empty());
+    }
+
+    #[test]
+    fn a_gap_marked_while_peek_runs_is_still_reported() {
+        // The interleaving the old `peek` got wrong: the consumer finds the
+        // queue empty, then the producer marks a stall and pushes the next
+        // event before the consumer looks again.
+        let q = EventQueue::<8>::new();
+        assert_eq!(q.peek(), Ok(None));
+        q.mark_stall();
+        q.push(7, 0);
+        assert_eq!(q.peek(), Err(Loss::FifoStall));
+        assert_eq!(q.len(), 0);
+        assert_eq!(q.newest_is_deassert(), None);
+        // A consumer that somehow got past the gap still sees the loss,
+        // never the events after it.
+        let q = EventQueue::<8>::new();
+        q.push(1, 0);
+        q.push(3, 0);
+        q.pop();
+        q.pop();
+        q.gap_at.store(1, Ordering::Relaxed);
+        q.gap.store(GAP_STALL, Ordering::Release);
+        q.push(5, 0);
+        assert_eq!(q.peek(), Err(Loss::FifoStall));
+        assert_eq!(q.len(), 0);
+    }
+
+    #[test]
+    fn newest_waiting_event() {
+        let q = EventQueue::<4>::new();
+        assert_eq!(q.newest_is_deassert(), None);
+        q.push(0b100, 0); // assert
+        assert_eq!(q.newest_is_deassert(), Some(false));
+        q.push(0b101, 0); // deassert
+        assert_eq!(q.newest_is_deassert(), Some(true));
     }
 
     #[test]
