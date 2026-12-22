@@ -3,14 +3,17 @@
 //! The traffic is **synthetic**: it exercises the format and the decoder
 //! (chip selects, missing chip selects, repeats, long transfers, overflow,
 //! truncation, unknown clock) but does not model any real device's
-//! protocol. Byte values are arbitrary. Transfer sizes and clock speeds use
-//! the `UNVERIFIED_*` constants from [`crate::exi`] only so the data looks
-//! plausible; nothing checks them.
+//! protocol. Byte values are mostly arbitrary. Device numbers, transfer
+//! sizes, clock speeds and the one device-ID reply use the constants in
+//! [`crate::exi`] only so the data looks plausible; nothing checks them.
+//! Block lengths use [`UNVERIFIED_DMA_LENGTH_MULTIPLE_BYTES`], an
+//! unverified fact.
 //!
 //! The same seed always gives byte-identical output, on every platform.
 
 use crate::exi::{
-    UNVERIFIED_DMA_BLOCK_BYTES, UNVERIFIED_IMMEDIATE_MAX_BYTES, UNVERIFIED_NOMINAL_SPEEDS_HZ,
+    BBA_ID, IMMEDIATE_MAX_BYTES, NOMINAL_SPEEDS_HZ, ROM_RTC_SRAM_DEVICE, SLOT_A_DEVICE, SP1_DEVICE,
+    UNVERIFIED_DMA_LENGTH_MULTIPLE_BYTES,
 };
 use crate::model::{
     ChipSelect, OverflowRecord, PinAssignment, Record, Signal, Transaction, tx_flags,
@@ -89,16 +92,16 @@ impl Builder {
 
 /// Generate a synthetic capture from `seed`.
 pub fn generate(seed: u64) -> Capture {
-    let speeds = UNVERIFIED_NOMINAL_SPEEDS_HZ;
-    let nominal = speeds[4];
+    let speeds = NOMINAL_SPEEDS_HZ;
+    let nominal = speeds[4]; // 16 MHz (CLK field 4)
     let mut b = Builder {
         rng: Rng::new(seed),
         now_ns: 0,
         records: Vec::new(),
     };
-    let cs0 = ChipSelect(0);
-    let cs1 = ChipSelect(1);
-    let cs2 = ChipSelect(2);
+    let cs0 = ChipSelect(SLOT_A_DEVICE);
+    let cs1 = ChipSelect(ROM_RTC_SRAM_DEVICE);
+    let cs2 = ChipSelect(SP1_DEVICE);
 
     // Bursts on the shared lines with no visible chip select.
     for _ in 0..3 {
@@ -106,13 +109,14 @@ pub fn generate(seed: u64) -> Capture {
         let inp = b.rng.bytes(4);
         b.tx(nominal, ChipSelect::NONE, 0, out, inp);
     }
-    // Command with a reply, then a write with nothing driven on DI.
+    // Command with a reply (the BBA's device ID; synthetic: not the real
+    // probe's speed or shape), then a write with nothing driven on DI.
     b.tx(
         nominal,
         cs2,
         0,
         vec![0, 0, 0, 0],
-        vec![0x04, 0x02, 0x02, 0x00],
+        BBA_ID.to_be_bytes().to_vec(),
     );
     b.tx(nominal, cs2, 0, vec![0x80, 0, 0, 0], vec![]);
     // 40 identical repeats of that write: collapses to one line.
@@ -121,11 +125,11 @@ pub fn generate(seed: u64) -> Capture {
     }
     // Different reply breaks the run.
     b.tx(nominal, cs2, 0, vec![0x80, 0, 0, 0], vec![0, 0, 0, 0x01]);
-    // A single repeat on another device: not collapsed.
+    // A single repeat on another device, at 4 MHz (CLK field 2): not collapsed.
     b.tx(speeds[2], cs1, 0, vec![0x20, 0x00], vec![]);
     b.tx(speeds[2], cs1, 0, vec![0x20, 0x00], vec![]);
     // A block read: short command, long reply.
-    let block = b.rng.bytes(UNVERIFIED_DMA_BLOCK_BYTES);
+    let block = b.rng.bytes(UNVERIFIED_DMA_LENGTH_MULTIPLE_BYTES);
     b.tx(nominal, cs2, 0, vec![0xA0, 0x00, 0x01, 0x00], block);
     // Lost data is always reported.
     let ts = b.now_ns;
@@ -135,7 +139,7 @@ pub fn generate(seed: u64) -> Capture {
     }));
     b.now_ns += 50_000;
     // A long transfer the analyzer stopped storing part-way through.
-    let long = b.rng.bytes(16 * UNVERIFIED_DMA_BLOCK_BYTES);
+    let long = b.rng.bytes(16 * UNVERIFIED_DMA_LENGTH_MULTIPLE_BYTES);
     b.tx(
         nominal,
         cs2,
@@ -189,7 +193,8 @@ pub struct TrafficConfig {
     /// Clock every transaction runs at, in hertz (0 means unknown).
     pub clock_hz: u32,
     /// Chip selects to spread traffic across. [`ChipSelect::NONE`] adds
-    /// bursts with no visible chip select. Empty means `[ChipSelect(0)]`.
+    /// bursts with no visible chip select. Empty means slot A only
+    /// (`[ChipSelect(SLOT_A_DEVICE)]`).
     pub devices: Vec<ChipSelect>,
     /// Number of transactions to generate.
     pub transactions: u64,
@@ -202,8 +207,8 @@ impl Default for TrafficConfig {
     fn default() -> Self {
         TrafficConfig {
             seed: FIXTURE_SEED,
-            clock_hz: UNVERIFIED_NOMINAL_SPEEDS_HZ[4],
-            devices: vec![ChipSelect(0), ChipSelect(2)],
+            clock_hz: NOMINAL_SPEEDS_HZ[4], // 16 MHz (CLK field 4)
+            devices: vec![ChipSelect(SLOT_A_DEVICE), ChipSelect(SP1_DEVICE)],
             transactions: 1_000,
             gap_ns: (2_000, 20_000),
         }
@@ -231,7 +236,7 @@ impl Traffic {
     /// Start a stream. A reversed gap range is swapped.
     pub fn new(mut cfg: TrafficConfig) -> Self {
         if cfg.devices.is_empty() {
-            cfg.devices.push(ChipSelect(0));
+            cfg.devices.push(ChipSelect(SLOT_A_DEVICE));
         }
         if cfg.gap_ns.0 > cfg.gap_ns.1 {
             cfg.gap_ns = (cfg.gap_ns.1, cfg.gap_ns.0);
@@ -278,13 +283,13 @@ impl Iterator for Traffic {
         let (out, inp) = match (self.rng.range(0, 8), previous) {
             (0..=3, Some(i)) => (self.last[i].1.clone(), self.last[i].2.clone()),
             (0..=1 | 4..=5, _) => {
-                let out = self.rng.bytes(UNVERIFIED_IMMEDIATE_MAX_BYTES);
-                (out, self.rng.bytes(UNVERIFIED_IMMEDIATE_MAX_BYTES))
+                let out = self.rng.bytes(IMMEDIATE_MAX_BYTES);
+                (out, self.rng.bytes(IMMEDIATE_MAX_BYTES))
             }
-            (2..=3 | 6, _) => (self.rng.bytes(UNVERIFIED_IMMEDIATE_MAX_BYTES), Vec::new()),
+            (2..=3 | 6, _) => (self.rng.bytes(IMMEDIATE_MAX_BYTES), Vec::new()),
             _ => {
                 let out = vec![0xA0, 0x00, self.rng.range(0, 256) as u8, 0x00];
-                (out, self.rng.bytes(UNVERIFIED_DMA_BLOCK_BYTES))
+                (out, self.rng.bytes(UNVERIFIED_DMA_LENGTH_MULTIPLE_BYTES))
             }
         };
         let bytes = out.len().max(inp.len()) as u64;
