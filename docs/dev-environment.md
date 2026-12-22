@@ -9,8 +9,8 @@ Commands and versions here are a starting point. If something has changed upstre
 | Raspberry Pi Pico 2 (RP2350), e.g. Pico 2 H | Bench analyzer for M1 firmware |
 | Raspberry Pi Pico (RP2040) running [debugprobe](https://github.com/raspberrypi/debugprobe), or the official Raspberry Pi Debug Probe | SWD flashing and debugging of the bench board |
 | Breadboard, jumper wires | Wiring |
-| 330 Ω resistors | Self-test loopback. Put one in series in each generator-to-capture jumper, so a firmware mistake that sets both pins as outputs can't damage them. |
-| 47 Ω and 100 Ω resistors | Series-resistor experiments matching the board's tap (33 to 100 Ω) |
+| 100 Ω resistors | Self-test loopback. Put one in series in each generator-to-capture jumper, so a firmware mistake that sets both pins as outputs can't damage them: 100 Ω keeps a fault current at about 16 mA or less. Don't go much higher: with about 10 pF on the input, 330 Ω gives a 10 to 90 % rise of about 7 ns, against a half period of 18.5 ns at 27 MHz. |
+| 47 Ω resistors | Series-resistor experiments matching the board's tap (33 to 100 Ω), with the 100 Ω ones above |
 | Micro-USB data cables | One per board |
 | Multimeter | M2 continuity check between SP1 and slot A |
 
