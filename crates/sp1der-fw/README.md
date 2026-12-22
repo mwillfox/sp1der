@@ -56,7 +56,8 @@ Two state machines watch the inputs; neither drives a pin. Their programs are in
 - **CS watcher (SM1).** Counts a 30-bit timestamp (one count per 3 system clocks, 20 ns at 150 MHz) and pushes one event word per CS edge. At each assert it raises a PIO IRQ flag.
 - **Window markers.** The sampler checks the flag after each sample. When it is set, the next loop takes its sample, then inserts a marker nibble and clears the flag. Each CS window is therefore marked inside the sample stream itself, after its second sample.
 - **Timing.** The marker work is split across two loops, so no path runs more than 3 instructions between a sampling edge and the next `wait 0`. At 150 MHz that `wait 0` always issues while CLK is still low, for clocks up to about 30 MHz: at 27 MHz the low half lasts from 2.8 to 5.6 system clocks after the edge, and the `wait 0` issues 4 to 5 clocks after it. No overclock is needed.
-- **Parser** ([`sp1der_capture::parser`](../sp1der-capture/src/parser.rs)). Pairs marked windows with assert events, builds the transaction's DO and DI bytes, and emits transaction records (timestamped at the assert edge) and edge records for each CS edge. A window that ends with no later activity is closed by flushing the sampler's partial word (`push noblock`). Timestamps use 128-bit arithmetic, so they stay exact for any capture length.
+- **Parser** ([`sp1der_capture::parser`](../sp1der-capture/src/parser.rs)). Pairs marked windows with assert events, builds the transaction's DO and DI bytes, and emits transaction records (timestamped at the assert edge) and edge records for each CS edge. Timestamps use 128-bit arithmetic, so they stay exact for any capture length.
+- **Settle points.** Whenever a drain pass catches up with windows or events pending, the engine flushes the sampler twice (`push noblock`) and reads its program counter in between. If the second flush pushed an empty word, no sample came between them, and the program counter says whether the sampler owes a marker. With that the parser closes the open window at its deassert, emits windows with no clock edges, and gives a window with a single clock edge its one bit, all without waiting for the next marker. Runs of clockless windows never pile up in the event queue, and the last windows of a capture are emitted.
 
 **Consistency checks.** The parser checks every marker-to-event pairing and reports a desync when one cannot be right:
 
@@ -64,7 +65,9 @@ Two state machines watch the inputs; neither drives a pin. Their programs are in
 - an assert event later than the word that holds its marker;
 - a marker whose second held sample has CS deasserted.
 
-The engine then restarts both streams together and sends an overflow record. The checks catch most slips, not all: see the known limits.
+The engine then restarts both streams together and sends an overflow record.
+
+**Ambiguous windows.** The watcher marks a window empty when the sampler has not cleared the window flag by the deassert. A window with a single clock edge looks the same: the sampler took one sample and puts the marker after the next, which belongs to the next window. A settle point between the two windows tells them apart. Without one, the parser reports a loss (an overflow record) before either window's records and drops both transactions, keeping their edge records, whose times are exact.
 
 Polarity assumptions (CS active low, sampling on the rising edge, MSB first) are not `verified` in [exi-facts.md](../../docs/exi-facts.md). They live in [`sp1der_capture::exi`](../sp1der-capture/src/exi.rs) and are applied through pad input and output inversion and the byte assembler's bit order, so the PIO programs themselves never depend on them (hard rule 4).
 
@@ -72,29 +75,31 @@ Known limits of the draft, for M1 and M4:
 
 - A sample taken after CLK has already fallen reads as padding and is lost; the parser counts such nibbles where it can. Above about 30 MHz the sampler cannot keep up at 150 MHz.
 - A window whose first clock edge comes within about 4 system clocks of its CS assert gets its marker one sample late, and its first bit lands in the previous window.
-- A window with a single clock edge cannot be marked correctly. If another window follows with no CS-deasserted clock edge between them, the first comes out empty and its bit is prepended to the next window, with no desync reported. The same can happen when a deassert lands within about 3 system clocks of a window's second edge.
-- Windows with no clock edges are consumed only at a later marker. A long run of them can fill the event queue, and empty windows after the last marker are not emitted.
-- An event-queue overflow or a FIFO stall is detected only when a drain pass catches up, so some records can go out mis-timed before the overflow record.
-- A frame that times out part-way merges on the wire with the next frame. The host loses both, but the device counts one overflow; the host still sees the `seq` gap.
-- A loss during the final drain can produce duplicate overflow records (`Unread`, then another on the next `next_word`).
-
-These are tracked in [#19](https://github.com/mwillfox/sp1der/issues/19).
+- A window with no clock edges, or with one, directly followed by another window with no settle point between them is reported as a loss (see above), even when it really was clockless. Back-to-back windows a few microseconds apart never get a settle point between them.
 - Clock edges with CS deasserted (other devices on the shared lines) are counted and dropped; transactions framed by clock gaps are not produced yet.
 - The clock frequency field of transaction records is 0 (unknown).
 
 ### Buffers and data loss
 
 - **Ring.** DMA channel 0 copies sampler words into a 256 KiB ring and chains to channel 1, which writes the ring's start address back into channel 0's write-address trigger register, so the next lap starts at once. (The DMA's own address wrapping only covers rings up to 32 KiB.)
-- **Laps.** Each lap raises `DMA_IRQ_1`, which counts laps, so the writer's position is exact however far the reader falls behind. The DMA never waits for the reader. `Capture::next_word` refuses a word the writer has lapped, checking before and after the read.
-- **Events.** CS watcher events reach the CPU through `PIO0_IRQ_1`, which moves them, stamped with the device clock, into a 16,384-event queue (128 KiB). The stamp resolves the 30-bit counter's wraps (every 21.5 s at 150 MHz). The parser takes events only when it needs them, so they wait in that queue in step with the sampler words in the ring.
-- **Loss.** A ring overrun, a full event queue, a state machine stalled on a full FIFO, or a parser desync is data loss. The engine stops both state machines, drops every unread word and event, restarts both streams at the same moment, and sends an overflow record. The parser continues with a time offset, at the next complete window. Loss is never silent.
+- **Laps.** Each lap raises `DMA_IRQ_1`, which counts laps, so the writer's position is exact however far the reader falls behind. The DMA never waits for the reader. `Capture::next_word` refuses a word the writer has lapped, checking before and after the read. The position is read so that it can only fall short, never overshoot, and a lap that ends during the read is retried, so the estimate is never a lap behind.
+- **Events.** CS watcher events reach the CPU through `PIO0_IRQ_1`, which moves them, stamped with the device clock, into a 16,384-event queue (128 KiB, [`sp1der_capture::events`](../sp1der-capture/src/events.rs)). The stamp resolves the 30-bit counter's wraps (every 21.5 s at 150 MHz). The parser takes events only when it needs them, so they wait in that queue in step with the sampler words in the ring.
+- **Loss.** A ring overrun, a full event queue, a state machine stalled on a full FIFO, or a parser desync is data loss. Each is reported where it happened in the streams, before any record built from data after it ([`sp1der_capture::stream`](../sp1der-capture/src/stream.rs)):
+  - a ring overrun at the overwritten word;
+  - a sampler stall at the first word after the last clean stall check (the writer position is read before each check);
+  - a full event queue or a watcher stall at the first missing event: the queue records the gap, and the event interrupt checks the watcher's stall flag before every word it moves.
+
+  The engine then stops both state machines, drops every unread word and event, restarts both streams at the same moment, and sends one overflow record. The parser continues with a time offset, at the next complete window. Once the capture has stopped, a loss drops what is left instead, so it is reported once. An ambiguous window (above) is reported the same way, but needs no restart: the streams are still in step. Loss is never silent.
 
 ### Bounded waits (hard rule 6)
 
-- The capture loop wakes every 100 µs. A pass through the parser checks for an abort, the capture's deadline and a 5 ms budget only every 64 parser steps, and the sends inside a pass are not counted against the budget.
-- Every USB frame write times out after 250 ms. A frame that times out is dropped and counted as an overflow in `Finished`. Its `seq` was used, so the host sees a gap.
-- So every wait is finite (hard rule 6), but with a host that stops reading, one pass can last seconds: up to about 64 × 250 ms, more with multi-frame records. A host `Abort` waits for the pass, because its `Ack` needs the sender lock.
-- After the capture stops, the engine sends what is left with a 2 s budget, checked the same way, then reports the rest as lost.
+- The capture loop wakes every 100 µs and runs one drain pass. A pass ends at a 5 ms budget or the capture's deadline, checked after every send and every 64 parser steps, so it overruns by at most one send. A send is one record or message, and stops at its first failed frame.
+- With the host reading, a frame leaves in about 2 ms or less, so a pass lasts about 5 to 7 ms.
+- Every USB frame write times out after 250 ms. A frame that times out is dropped and counted as an overflow in `Finished`, and its `seq` was used, so the host sees a gap. The link is then marked stalled: later frames are dropped at once (each counted, each using a `seq`), except one probe, a lone `0x00` with a 2 ms timeout, every 10 ms. When a probe goes through, sending resumes.
+- So with a host that stops reading, the first pass lasts at most 5 ms + 250 ms, and every later pass at most about 7 ms. The parser keeps up meanwhile, so the ring does not overrun.
+- After a frame that failed part way, the next frame is preceded by a lone `0x00` (the protocol allows one at any time), so the host loses only the cut frame, not the next one too.
+- A host `Abort` waits for at most one frame write: the engine steps aside for the command task between its sends. The pass then ends right after the engine's next send.
+- After the capture stops, the engine sends what is left with a 2 s budget, checked the same way, then reports the rest as lost, once.
 
 ### Self-test (PIO1)
 
@@ -104,7 +109,7 @@ These are tracked in [#19](https://github.com/mwillfox/sp1der/issues/19).
 - **Generator pins at rest.** The GPIOs are high impedance before and after the test. While high impedance, CLK is pulled to its idle level and CS to deasserted. With the jumpers fitted, the capture inputs then stay quiet during the clock check instead of floating.
 - **Traffic** ([`sp1der_capture::pattern`](../sp1der-capture/src/pattern.rs)). Transactions of 1 to 8 bytes with random DO and DI bytes, from a xorshift32 seeded by the command. Provisional, and shared, so the host can reproduce it.
 - **Run.** The self-test arms a protocol capture with an immediate trigger, feeds the generator's 8-word TX FIFO every 100 µs, and finishes with `SelfTestDone` once every transaction has arrived.
-- **Panics and faults** ([`src/fault.rs`](src/fault.rs)). They first stop PIO1, force the generator GPIOs' output enable off, and stop the ring DMA, then log and halt. This cleanup does not run after a stack overflow: the overflow faults through MSPLIM, the `HardFault` handler's prologue (`push {r7, lr}`) faults again, and the core locks up with the generator outputs as they were. This is tracked in [#19](https://github.com/mwillfox/sp1der/issues/19); M1 should check whether the watchdog or lockup reset covers it.
+- **Panics and faults** ([`src/fault.rs`](src/fault.rs)). They first stop PIO1, force the generator GPIOs' output enable off, and stop the ring DMA, then log and halt. This also works after a stack overflow: `HardFault` is an assembly entry that clears MSPLIM and switches to a 1 KiB fault stack of its own before it runs any Rust, so it cannot fault again on the overflowed stack.
 
 ### USB
 
@@ -128,4 +133,4 @@ Checked in December 2026; nothing found runs these programs unmodified.
 - [rp2040-pio-emulator](https://github.com/NathanY3G/rp2040-pio-emulator) (`pioemu`, Python) emulates one state machine, not a whole PIO block, and does not implement the `IRQ` instruction or `WAIT IRQ`. The sampler and the CS watcher run together and talk through an IRQ flag.
 - The official `pioasm` assembles programs but does not simulate them.
 
-So M1 tests the programs on hardware, with the loopback self-test. What can be tested without the PIO is tested on the host: `sp1der-capture`'s unit tests cover the parser (pairing, empty windows, padding, desync detection, timestamps over long captures), the generator's word encoding, and the programs' sizes and wrap points. If off-hardware tests become worth it, the options are adding `wait jmppin` and IRQ status to picoem's `PioBlock` upstream, or a small instruction-level model of the subset these programs use, driven by recorded or synthetic pin traces.
+So M1 tests the programs on hardware, with the loopback self-test. What can be tested without the PIO is tested on the host: `sp1der-capture`'s unit tests cover the parser (pairing, empty and single-edge windows, settle points, padding, desync detection, timestamps over long captures), the drain loop against a model of the sampler and the watcher (every loss reported once, before any record it affects, with drains at random points), the event queue's gaps, the generator's word encoding, and the programs' sizes and wrap points. If off-hardware tests become worth it, the options are adding `wait jmppin` and IRQ status to picoem's `PioBlock` upstream, or a small instruction-level model of the subset these programs use, driven by recorded or synthetic pin traces.

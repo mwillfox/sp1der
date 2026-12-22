@@ -72,6 +72,8 @@ A receiver can join the stream at any byte, and can survive corrupt bytes:
 
 USB bulk transfers already carry their own CRC and retries, so corruption in transit is not expected. The CRC is there for the mid-stream join, and for bugs.
 
+A device that gives up on a frame part way (its write timed out) writes a lone `0x00` before its next frame, so the cut frame fails on its own and the next one decodes. The host sees the cut frame's `seq` gap. While the host is not reading, the device drops whole frames instead of writing them, each with its own `seq`, so the gap shows when reading resumes.
+
 ### Detecting a broken stream
 
 The host must never treat a damaged stream as complete. It has these checks, in `sp1der-proto` unless noted:
