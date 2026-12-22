@@ -92,8 +92,8 @@ impl Info {
 /// leading delimiter included. What is left then is dropped.
 ///
 /// **Stalled link.** A send that times out marks the link stalled. While
-/// it is, capture data ([`Urgency::Normal`]) is dropped at once, its `seq`
-/// used, except that every [`PROBE_INTERVAL`] one send first probes the
+/// it is, capture data ([`Urgency::Normal`]) is dropped at once, one `seq`
+/// used per message or record (however many frames it had), except that every [`PROBE_INTERVAL`] one send first probes the
 /// link with a lone `0x00` for at most [`PROBE_TIMEOUT`]. Replies and
 /// one-off messages ([`Urgency::Urgent`]) always probe, with the full
 /// [`WRITE_TIMEOUT`]. When a probe goes through, the link is back. So a

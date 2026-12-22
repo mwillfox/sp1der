@@ -72,7 +72,7 @@ A receiver can join the stream at any byte, and can survive corrupt bytes:
 
 USB bulk transfers already carry their own CRC and retries, so corruption in transit is not expected. The CRC is there for the mid-stream join, and for bugs.
 
-A device that gives up on a frame part way (its write timed out) writes a lone `0x00` before its next frame, so the cut frame fails on its own and the next one decodes. The host sees the cut frame's `seq` gap. A send (one message, or one record with all its parts) that is not done within 250 ms is cut off this way. The device then treats the link as stalled: it drops every capture frame at once, each with its own `seq`, until a probe (a lone `0x00`, tried every 10 ms) gets through. Replies to commands, `Armed`, `Triggered` and `Finished` are still tried for up to 250 ms each. So after a host stops reading for longer than a send's 250 ms, it loses all capture data until it reads again, and sees the gap when it does.
+A device that gives up on a frame part way (its write timed out) writes a lone `0x00` before its next frame, so the cut frame fails on its own and the next one decodes. The host sees the cut frame's `seq` gap. A send (one message, or one record with all its parts) that is not done within 250 ms is cut off this way. The device then treats the link as stalled: it drops all capture data at once until a probe (a lone `0x00`, tried every 10 ms) gets through. Each dropped message or record, even one of several parts, uses one `seq`, so the gap shows but is smaller than the number of frames lost. Replies to commands, `Armed`, `Triggered` and `Finished` are still tried for up to 250 ms each. So after a host stops reading for longer than a send's 250 ms, it loses all capture data until it reads again, and sees the gap when it does.
 
 ### Detecting a broken stream
 
@@ -403,7 +403,7 @@ The first four fields are version-stable. Strings are UTF-8 with a 1-byte length
 | 12 | 4 | buffer used (bytes) | Captured data waiting to be sent. |
 | 16 | 4 | transactions | Recorded since the last arm. |
 | 20 | 4 | lost | Transactions lost to overflow since the last arm, where the device knew the count. |
-| 24 | 4 | overflows | Losses since the last arm: overflow records sent, plus frames the device dropped. |
+| 24 | 4 | overflows | Losses since the last arm: overflow records sent, plus messages and records the device failed to send whole (one each, however many frames). |
 
 A capture that has ended shows state idle; its outcome is in the `Finished` message.
 
@@ -435,7 +435,7 @@ The capture ended. Every record of the capture was sent before this message.
 | 1 | 4 | transactions | Recorded. |
 | 5 | 8 | bytes | Payload bytes recorded (DO plus DI, or raw samples). |
 | 13 | 4 | lost | Transactions lost to overflow, where the device knew the count. Nothing was lost only when `overflows` is also 0. |
-| 17 | 4 | overflows | Losses: overflow records sent, plus frames the device dropped. One loss can count twice (an overflow record that was itself dropped). |
+| 17 | 4 | overflows | Losses: overflow records sent, plus messages and records the device failed to send whole (one each, however many frames). One loss can count twice (an overflow record that was itself dropped). |
 
 ### `0x90` Record
 
