@@ -97,6 +97,26 @@ pub fn sampler() -> Program<MAX> {
     a.assemble_with_wrap(wrap_source, wrap_target)
 }
 
+/// Whether the sampler owes a marker, from its program counter (as an
+/// offset from the program's origin), for a settle point
+/// ([`crate::parser::SettlePoint`]). Only meaningful when it took no sample
+/// around the reading: then it rests at one of its `wait`s, or, if halted,
+/// wherever it stopped.
+///
+/// - Offsets 6 to 8 (the flagged path's waits, and its `in` if halted
+///   there): it saw the window flag on its newest sample and owes the
+///   marker after the next one.
+/// - Offsets 0 to 2 (start, the main loop's waits) and 10 (the marker is
+///   already in the ISR): nothing owed.
+/// - Elsewhere (only if halted mid-path): unknown, `None`.
+pub const fn sampler_marker_pending(offset: u8) -> Option<bool> {
+    match offset {
+        0..=2 | 10 => Some(false),
+        6..=8 => Some(true),
+        _ => None,
+    }
+}
+
 /// Cycles of the CS watcher's loops, one count of X each.
 pub const WATCH_LOOP_CYCLES: u32 = 3;
 
@@ -247,6 +267,25 @@ mod tests {
         assert_eq!(p.wrap.target, 1);
         assert_eq!(usize::from(p.wrap.source), p.code.len() - 1);
         assert_eq!(p.version, pio::PioVersion::V1);
+    }
+
+    #[test]
+    fn marker_pending_offsets_match_the_sampler() {
+        let code = sampler().code;
+        let is_wait = |i: usize| code[i] & 0xE000 == 0x2000;
+        let is_in = |i: usize| code[i] & 0xE000 == 0x4000;
+        // Main loop: wait 0, wait 1, then the sample.
+        assert!(is_wait(1) && is_wait(2) && is_in(3));
+        // Flagged path: wait 0, wait 1, the sample, the marker, irq clear.
+        assert!(is_wait(6) && is_wait(7) && is_in(8) && is_in(9));
+        assert_eq!(code[10] & 0xE000, 0xC000); // IRQ
+        assert_eq!(code.len(), 11);
+        for (offset, pending) in [(1, false), (2, false), (6, true), (7, true), (10, false)] {
+            assert_eq!(sampler_marker_pending(offset), Some(pending));
+        }
+        for offset in [3, 4, 5, 9] {
+            assert_eq!(sampler_marker_pending(offset), None);
+        }
     }
 
     #[test]

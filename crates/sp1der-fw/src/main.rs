@@ -97,6 +97,7 @@ async fn main(spawner: Spawner) {
         generator,
         inputs,
         parser: PARSER.init(sp1der_capture::parser::Parser::new()),
+        pump: sp1der_capture::stream::Pump::new(),
         tx,
         sys_hz,
     };

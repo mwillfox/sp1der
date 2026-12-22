@@ -1,42 +1,62 @@
 //! The capture engine: runs `Arm` and `SelfTest` commands to completion.
 //!
-//! Every wait is finite (hard rule 6), but some are long. The capture loop
-//! wakes every [`POLL`]. A pass through the parser checks for an abort, the
-//! capture's deadline and [`DRAIN_BUDGET`] only every 64 parser steps, and
-//! the sends inside a pass are not counted against the budget: each frame
-//! may take up to the USB write timeout (250 ms, see `usb::Tx`). With a
-//! host that stops reading, one pass can therefore last seconds (up to
-//! about 64 x 250 ms, more with multi-frame records), and an `Abort` waits
-//! for it, because its `Ack` needs the sender lock. The final drain is
-//! bounded the same way, not by [`FINAL_DRAIN_BUDGET`] alone.
+//! **Bounded waits (hard rule 6).** The capture loop wakes every [`POLL`]
+//! and runs one drain pass, which ends at [`DRAIN_BUDGET`] or the capture's
+//! deadline, whichever is first. The pass checks the clock and the abort
+//! flag after every send and every 64 parser steps, so it overruns its end
+//! by at most one send (and 64 steps, well under a millisecond). One send
+//! is one record or message, and stops at its first failed frame:
+//!
+//! - **Host reading:** a frame leaves in about 2 ms or less (a full 2 KiB
+//!   frame at USB full speed), so a pass lasts about 5 to 7 ms.
+//! - **Host stopped reading:** the first frame to time out costs
+//!   `usb::WRITE_TIMEOUT` (250 ms) and marks the link stalled. From then on
+//!   a send is dropped at once and counted as overflow, except for one
+//!   probe of at most `usb::PROBE_TIMEOUT` (2 ms) every
+//!   `usb::PROBE_INTERVAL` (10 ms). So a pass lasts at most 5 ms + 250 ms
+//!   once, then at most about 7 ms, for as long as the host stalls. The
+//!   parser keeps up meanwhile, so the ring does not overrun.
+//!
+//! The final drain after the capture stops runs the same way with
+//! [`FINAL_DRAIN_BUDGET`]: at most 2 s plus one send.
+//!
+//! **Abort.** The command task's `Ack` needs the sender lock. The engine
+//! steps aside between sends when the command task waits for it
+//! (`usb::lock_for_engine`), so an `Abort` waits for at most one frame
+//! write, and the pass ends right after its next send.
+//!
+//! **Loss.** Every loss comes from [`Pump`], in stream order, before any
+//! record it affects, and once (see `sp1der_capture::stream`). The engine
+//! sends one overflow record for each.
 
 use core::sync::atomic::Ordering::Relaxed;
 
 use embassy_time::{Duration, Instant, Ticker};
 use sp1der_capture::exi;
-use sp1der_capture::parser::{Out, Parser, Poll, TriggerMode};
+use sp1der_capture::parser::{Out, Parser, TriggerMode};
 use sp1der_capture::pattern::{Feed, Pattern};
+use sp1der_capture::stream::{Drain, Loss, Pump};
 use sp1der_proto::{
     Armed, CaptureMode, DeviceMessage, DeviceState, ErrorKind, FinishReason, Finished, ModeKind,
     OverflowRecord, ProtocolLimits, RecordRef, SelfTestConfig, Trigger, Triggered, host_type,
 };
 
-use crate::capture::{Capture, Loss};
+use crate::capture::Capture;
 use crate::pins::CaptureInputs;
 use crate::selftest::{self, Generator};
 use crate::state::{self, ABORT, Command};
-use crate::usb::SharedTx;
+use crate::usb::{SharedTx, lock_for_engine};
 
 /// How often the capture loop wakes to drain the ring and the events.
 const POLL: Duration = Duration::from_micros(100);
 
-/// Time budget of a pass through the parser, checked every 64 parser
-/// steps. Time spent sending is not bounded by it (see the module docs).
+/// Time budget of a drain pass, checked after every send and every 64
+/// parser steps (see the module docs for the real bound).
 const DRAIN_BUDGET: Duration = Duration::from_millis(5);
 
 /// After the capture stops, the budget for sending what is left in the
 /// buffers before the rest is reported as lost. Checked like
-/// [`DRAIN_BUDGET`], so slow sends can overrun it.
+/// [`DRAIN_BUDGET`].
 const FINAL_DRAIN_BUDGET: Duration = Duration::from_secs(2);
 
 /// After the generator has sent everything, wait at least this long for
@@ -53,6 +73,8 @@ pub struct Engine {
     pub inputs: CaptureInputs,
     /// The parser and its transaction buffers.
     pub parser: &'static mut Parser,
+    /// The drain loop's state.
+    pub pump: Pump,
     /// The capture interface's sender.
     pub tx: &'static SharedTx,
     /// System clock.
@@ -79,8 +101,6 @@ struct Cx {
     overflows: u32,
     /// When the CS trigger fired, in ns since the capture started.
     fired: Option<u64>,
-    /// The state machines are stopped: no restart on loss.
-    stopped: bool,
 }
 
 impl Cx {
@@ -100,7 +120,7 @@ impl Cx {
 enum Drained {
     /// Every word and event written so far was parsed.
     CaughtUp,
-    /// Stopped early: budget, deadline, abort, or (when stopped) loss.
+    /// Stopped early: budget, deadline or abort.
     Early,
 }
 
@@ -189,13 +209,14 @@ impl Engine {
     }
 
     async fn refuse(&mut self, seq: u16, kind: ErrorKind) {
-        self.tx.lock().await.error(seq, kind).await;
+        lock_for_engine(self.tx).await.error(seq, kind).await;
     }
 
     async fn run(&mut self, mut run: Run) {
         state::reset_counters();
         self.parser
             .start(self.sys_hz, run.trigger, run.limits.max_tx_bytes);
+        self.pump = Pump::new();
         let started = self.capture.start();
         if let Some((clock_hz, _)) = run.self_test {
             // From here to `enable` there is no await: the last abort and
@@ -205,6 +226,7 @@ impl Engine {
                 // below finishes with reason Aborted.
             } else if let Err(kind) = selftest::recheck_quiet(self.inputs.clk()) {
                 self.capture.stop();
+                self.capture.release();
                 defmt::warn!("self-test refused: {}", defmt::Debug2Format(&kind));
                 return self.refuse(run.to_seq, kind).await;
             } else {
@@ -307,14 +329,18 @@ impl Engine {
         if run.self_test.is_some() {
             self.generator.disable();
         }
+        // From here a loss drops what is left instead of restarting, so it
+        // is reported once. The abort that ended the loop was taken, so it
+        // does not cut the final drain short.
         self.capture.stop();
-        cx.stopped = true;
         let end = Instant::now() + FINAL_DRAIN_BUDGET;
         if self.drain(&mut cx, end).await != Drained::CaughtUp {
-            self.report_loss(&mut cx, Loss::Unread).await;
+            let loss = self.pump.abandon(self.parser, &mut self.capture);
+            self.report_loss(&mut cx, loss).await;
         }
         self.parser.finish();
         self.drain(&mut cx, Instant::now() + DRAIN_BUDGET).await;
+        self.capture.release();
         let c = self.parser.counters;
         defmt::info!("capture finished: {}", c);
         let finished = DeviceMessage::Finished(Finished {
@@ -327,83 +353,33 @@ impl Engine {
         self.send_msg(&mut cx, &finished).await;
     }
 
-    /// Run events and sampler words through the parser and send what it
-    /// produces, until caught up, `end`, an abort, or (once stopped) data
-    /// loss. Then close a window whose deassert is the last event.
+    /// Run sampler words and events through the parser and send what it
+    /// produces and every loss, until caught up (and settled), `end` or an
+    /// abort. The clock and the abort flag are checked after every send
+    /// and every 64 parser steps.
     async fn drain(&mut self, cx: &mut Cx, end: Instant) -> Drained {
         let mut steps = 0u32;
         loop {
-            // Checking the clock costs a timer read; every 64 steps is
-            // well under a millisecond apart.
+            let sent = match self.pump.next(self.parser, &mut self.capture) {
+                Drain::CaughtUp => return Drained::CaughtUp,
+                Drain::Loss(loss) => {
+                    self.report_loss(cx, loss).await;
+                    true
+                }
+                Drain::Out(out) => self.send(cx, out).await,
+            };
+            // Checking the clock costs a timer read; 64 steps are well
+            // under a millisecond.
             steps = steps.wrapping_add(1);
-            if steps.is_multiple_of(64) && (ABORT.signaled() || Instant::now() >= end) {
+            if (sent || steps.is_multiple_of(64)) && (ABORT.signaled() || Instant::now() >= end) {
                 return Drained::Early;
             }
-            match self.parser.poll() {
-                Poll::NeedWord => match self.capture.next_word() {
-                    Ok(Some((word, read_ns))) => self.parser.feed(word, read_ns),
-                    Ok(None) => break,
-                    Err(loss) => {
-                        if !self.stream_loss(cx, loss).await {
-                            return Drained::Early;
-                        }
-                    }
-                },
-                Poll::NeedEvent => self.capture.pull_events(self.parser),
-                Poll::Desync(d) => {
-                    defmt::warn!("capture desync: {}", d);
-                    if !self.stream_loss(cx, Loss::Desync).await {
-                        return Drained::Early;
-                    }
-                }
-                Poll::Out(out) => self.send(cx, out).await,
-            }
         }
-        if let Some(loss) = self.capture.check_loss() {
-            self.stream_loss(cx, loss).await;
-            return Drained::Early;
-        }
-        // A window whose deassert is the last event: flush the sampler so
-        // its last samples reach the ring, parse them, and close it if no
-        // newer event arrived meanwhile.
-        if !self.window_ending() {
-            return Drained::CaughtUp;
-        }
-        self.capture.flush_sampler();
-        loop {
-            match self.parser.poll() {
-                Poll::NeedWord => match self.capture.next_word() {
-                    Ok(Some((word, read_ns))) => self.parser.feed(word, read_ns),
-                    Ok(None) => break,
-                    Err(loss) => {
-                        self.stream_loss(cx, loss).await;
-                        return Drained::Early;
-                    }
-                },
-                Poll::NeedEvent => self.capture.pull_events(self.parser),
-                Poll::Desync(_) => {
-                    self.stream_loss(cx, Loss::Desync).await;
-                    return Drained::Early;
-                }
-                Poll::Out(out) => self.send(cx, out).await,
-            }
-        }
-        if self.window_ending() {
-            self.parser.close_window();
-            while let Poll::Out(out) = self.parser.poll() {
-                self.send(cx, out).await;
-            }
-        }
-        Drained::CaughtUp
     }
 
-    /// Whether the open window's deassert is the newest event anywhere.
-    fn window_ending(&mut self) -> bool {
-        self.capture.pull_events(self.parser);
-        !self.capture.events_waiting() && self.parser.window_ending()
-    }
-
-    async fn send(&mut self, cx: &mut Cx, out: Out) {
+    /// Send what the parser produced. Returns whether anything was sent
+    /// (or dropped by the sender).
+    async fn send(&mut self, cx: &mut Cx, out: Out) -> bool {
         match out {
             Out::Triggered(t) => {
                 let at = state::device_time_ns(self.capture.started()) + t;
@@ -414,14 +390,18 @@ impl Engine {
             Out::Edge(edge) => {
                 self.send_record(cx, &RecordRef::Edge(edge)).await;
             }
+            Out::Overflow(record) => {
+                // A window the parser could not attribute (see
+                // `sp1der_capture::parser`).
+                cx.count_overflow();
+                self.send_record(cx, &RecordRef::Overflow(record)).await;
+            }
             Out::Transaction(header) => {
                 // Past a limit, further transactions are not recorded.
                 if cx.limit_reached() {
-                    return;
+                    return false;
                 }
-                let tx = self.tx;
-                let ok = tx
-                    .lock()
+                let ok = lock_for_engine(self.tx)
                     .await
                     .send_record(&self.parser.transaction(header))
                     .await;
@@ -433,33 +413,20 @@ impl Engine {
                 state::TRANSACTIONS.store(cx.transactions, Relaxed);
             }
         }
+        true
     }
 
     /// Send a message; a frame the host did not take counts as an overflow.
     async fn send_msg(&mut self, cx: &mut Cx, msg: &DeviceMessage<'_>) {
-        if !self.tx.lock().await.send(msg).await {
+        if !lock_for_engine(self.tx).await.send(msg).await {
             cx.count_overflow();
         }
     }
 
     async fn send_record(&mut self, cx: &mut Cx, record: &RecordRef<'_>) {
-        if !self.tx.lock().await.send_record(record).await {
+        if !lock_for_engine(self.tx).await.send_record(record).await {
             cx.count_overflow();
         }
-    }
-
-    /// Data lost from the sampler or event streams. While capturing,
-    /// restart both streams together and report it. Returns whether the
-    /// caller may keep draining (not once the capture has stopped).
-    async fn stream_loss(&mut self, cx: &mut Cx, loss: Loss) -> bool {
-        if cx.stopped {
-            self.report_loss(cx, loss).await;
-            return false;
-        }
-        let base_ns = self.capture.restart();
-        self.parser.resync(base_ns);
-        self.report_loss(cx, loss).await;
-        true
     }
 
     /// Send an overflow record for `loss`, unless it happened before the
