@@ -128,6 +128,10 @@ pub struct Config {
     pub dead_after: Option<Duration>,
     /// The `Armed` reply to an `Arm` is lost (its `seq` is skipped).
     pub lose_armed: bool,
+    /// The device's first frame `seq`.
+    pub first_seq: u16,
+    /// This write (counting from 0) times out after half its bytes.
+    pub write_timeout_at: Option<usize>,
 }
 
 impl Default for Config {
@@ -145,6 +149,8 @@ impl Default for Config {
             chunk: 64,
             dead_after: None,
             lose_armed: false,
+            first_seq: 40,
+            write_timeout_at: None,
         }
     }
 }
@@ -167,6 +173,7 @@ pub struct MockFirmware {
     decoder: FrameDecoder<MAX_MESSAGE_LEN>,
     /// While running: when the run ends (the device goes idle), if known.
     busy: Option<Option<Duration>>,
+    writes: usize,
 }
 
 impl MockFirmware {
@@ -177,16 +184,22 @@ impl MockFirmware {
             now: Duration::ZERO,
             out: VecDeque::new(),
             cursor: Duration::ZERO,
-            seq: 40,
+            seq: cfg.first_seq,
             corrupt_next: false,
             immediate: false,
             decoder: FrameDecoder::new(),
             busy: cfg.start_busy.then_some(None),
+            writes: 0,
             cfg,
         };
         let stale = m.cfg.stale.clone();
         m.queue_raw(&stale);
         m
+    }
+
+    /// Let time pass with nothing read.
+    pub fn advance(&mut self, d: Duration) {
+        self.now += d;
     }
 
     /// Host messages received of one type.
@@ -430,6 +443,13 @@ impl MockFirmware {
 
 impl Transport for MockFirmware {
     fn write(&mut self, bytes: &[u8], _timeout: Duration) -> Result<(), TransportError> {
+        let n = self.writes;
+        self.writes += 1;
+        let (bytes, result) = if self.cfg.write_timeout_at == Some(n) {
+            (&bytes[..bytes.len() / 2], Err(TransportError::WriteTimeout))
+        } else {
+            (bytes, Ok(()))
+        };
         let mut input = bytes;
         while !input.is_empty() {
             let (used, event) = self.decoder.feed(input);
@@ -441,7 +461,7 @@ impl Transport for MockFirmware {
                 }
             }
         }
-        Ok(())
+        result
     }
 
     fn read(&mut self, buf: &mut [u8], timeout: Duration) -> Result<usize, TransportError> {

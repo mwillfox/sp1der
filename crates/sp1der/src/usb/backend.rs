@@ -187,7 +187,13 @@ pub fn hz_text(hz: u32) -> String {
     } else {
         // Up to 3 decimals, trailing zeros dropped.
         let digits = format!("{:03}", frac * 1_000 / div);
-        format!("{whole}.{}{unit}", digits.trim_end_matches('0'))
+        let digits = digits.trim_end_matches('0');
+        if digits.is_empty() {
+            // A fraction below the third decimal.
+            format!("{whole}{unit}")
+        } else {
+            format!("{whole}.{digits}{unit}")
+        }
     }
 }
 
@@ -344,6 +350,11 @@ struct Run {
     /// often shows twice (a bad frame, then the `seq` gap after it), so
     /// more damage before the next record adds no second overflow.
     damage_reported: bool,
+    /// Overflow records the host added for damage (unknown count). Once
+    /// `Finished` gives the device's transaction count, the number of
+    /// transactions lost is known exactly, so these no longer count as
+    /// unknown.
+    host_unknown: u64,
     device_error: Option<String>,
     damage: Vec<String>,
 }
@@ -366,6 +377,7 @@ impl Run {
             last_ts: 0,
             damage_before_trigger: false,
             damage_reported: false,
+            host_unknown: 0,
             device_error: None,
             damage: Vec::new(),
         }
@@ -411,6 +423,7 @@ impl Run {
             self.triggered = true;
             if self.damage_before_trigger {
                 self.overflow(0);
+                self.host_unknown += 1;
             }
         }
         self.push(r);
@@ -426,6 +439,7 @@ impl Run {
         if self.triggered {
             if !self.damage_reported {
                 self.overflow(0);
+                self.host_unknown += 1;
                 self.damage_reported = true;
             }
         } else {
@@ -443,6 +457,19 @@ impl Run {
             // must have fired for the device to record anything.
             self.triggered = true;
             self.overflow(u32::try_from(missing).unwrap_or(u32::MAX));
+        }
+        if self.host_unknown > 0 {
+            // The device's count settles how many transactions the stream
+            // damage cost: `missing`, in the record above (none if 0). The
+            // earlier unknown-count records stay in the stream to mark
+            // where the damage was, but are not "more" lost transactions.
+            self.unknown = self.unknown.saturating_sub(self.host_unknown);
+            if self.damage.len() < MAX_DAMAGE_NOTES + 1 {
+                self.damage.push(format!(
+                    "the device's Finished count settles the loss: {missing} transactions did not arrive, including those at the earlier damage points"
+                ));
+            }
+            self.host_unknown = 0;
         }
         let end = match f.reason {
             FinishReason::LIMIT => CaptureEnd::Complete(StopReason::MaxTransactions),
@@ -699,6 +726,8 @@ pub struct UsbDevice<T: Transport> {
     decoder: Box<FrameDecoder<MAX_MESSAGE_LEN>>,
     rx: Vec<u8>,
     tx_seq: u16,
+    /// The last write timed out: start the next one with a delimiter.
+    resync: bool,
     st: State,
     info: InfoOwned,
     core_info: DeviceInfo,
@@ -745,6 +774,7 @@ impl<T: Transport> UsbDevice<T> {
             decoder: Box::new(FrameDecoder::new()),
             rx: vec![0u8; MAX_FRAME_LEN * 2],
             tx_seq: first_seq,
+            resync: false,
             st: State {
                 replies: VecDeque::new(),
                 rx_seq: SeqTracker::new(),
@@ -816,28 +846,13 @@ impl<T: Transport> UsbDevice<T> {
         self.core_info = self.info.to_core();
 
         // 3. GetStatus: map the device clock, and stop a running capture.
-        let wall0 = unix_ns_now();
-        let t0 = self.t.now();
-        let status = match self
-            .request(&HostMessage::GetStatus, REPLY_TIMEOUT)
-            .map_err(|e| e.to_string())?
-        {
-            Some(Reply::Status(s)) => s,
-            other => {
-                return Err(format!(
-                    "the analyzer did not answer GetStatus ({})",
-                    match other {
-                        None => "timed out".to_string(),
-                        Some(r) => format!("{r:?}"),
-                    }
-                ));
-            }
+        // A Finished seen from here on ends the earlier capture.
+        self.st.saw_finished = false;
+        let status = match self.map_clock().map_err(|e| e.to_string())? {
+            Some(s) => s,
+            None => return Err("the analyzer did not answer GetStatus".to_string()),
         };
-        let rtt = self.t.now().saturating_sub(t0);
-        let mid = wall0 + (rtt.as_nanos() / 2) as i128;
-        self.device_epoch_unix_ns = Some(mid - i128::from(status.device_time_ns));
         if status.state != DeviceState::IDLE {
-            self.st.saw_finished = false;
             match self
                 .request(&HostMessage::Abort, REPLY_TIMEOUT)
                 .map_err(|e| e.to_string())?
@@ -873,6 +888,27 @@ impl<T: Transport> UsbDevice<T> {
         Ok(())
     }
 
+    /// Send `GetStatus` and map the device clock to wall-clock time from
+    /// its reply: the reply's device time is taken as read halfway through
+    /// the round trip. Returns the status, or `None` if no reply came.
+    fn map_clock(&mut self) -> Result<Option<proto::Status>, DeviceError> {
+        let wall0 = unix_ns_now();
+        let t0 = self.t.now();
+        let Some(Reply::Status(status)) = self.request(&HostMessage::GetStatus, REPLY_TIMEOUT)?
+        else {
+            return Ok(None);
+        };
+        let rtt = self.t.now().saturating_sub(t0);
+        let mid = wall0 + (rtt.as_nanos() / 2) as i128;
+        self.device_epoch_unix_ns = Some(mid - i128::from(status.device_time_ns));
+        Ok(Some(status))
+    }
+
+    /// The analyzer's system clock in hertz, from its `DeviceInfo`.
+    pub fn sys_clock_hz(&self) -> u32 {
+        self.info.sys_clock_hz
+    }
+
     /// Whether the device has every capability bit in `bits`.
     pub fn has(&self, bits: u32) -> bool {
         self.info.has(bits)
@@ -882,6 +918,12 @@ impl<T: Transport> UsbDevice<T> {
     #[cfg(test)]
     pub fn transport(&self) -> &T {
         &self.t
+    }
+
+    /// The transport, for tests.
+    #[cfg(test)]
+    pub fn transport_mut(&mut self) -> &mut T {
+        &mut self.t
     }
 
     fn check_alive(&self) -> Result<(), DeviceError> {
@@ -895,10 +937,17 @@ impl<T: Transport> UsbDevice<T> {
         self.check_alive()?;
         let seq = self.tx_seq;
         self.tx_seq = self.tx_seq.wrapping_add(1);
-        let mut wire = [0u8; MAX_FRAME_LEN];
-        let n = encode_frame(seq, msg, &mut wire)
+        // One spare byte in front, for a resynchronizing delimiter.
+        let mut wire = [0u8; MAX_FRAME_LEN + 1];
+        let n = encode_frame(seq, msg, &mut wire[1..])
             .map_err(|e| DeviceError::InvalidRequest(format!("cannot encode the command: {e}")))?;
-        if let Err(e) = self.t.write(&wire[..n], WRITE_TIMEOUT) {
+        // After a write timeout, part of that frame may have reached the
+        // device; a lone delimiter first keeps it from merging with this one.
+        let start = if self.resync { 0 } else { 1 };
+        if let Err(e) = self.t.write(&wire[start..=n], WRITE_TIMEOUT) {
+            if e == TransportError::WriteTimeout {
+                self.resync = true;
+            }
             let e = transport_error(e);
             if let DeviceError::Disconnected(msg) = &e {
                 self.st.dead = Some(msg.clone());
@@ -910,6 +959,7 @@ impl<T: Transport> UsbDevice<T> {
             }
             return Err(e);
         }
+        self.resync = false;
         Ok(seq)
     }
 
@@ -991,6 +1041,10 @@ impl<T: Transport> UsbDevice<T> {
         if self.st.run.as_ref().is_some_and(Run::active) {
             return Err(StartError::Device(DeviceError::Busy));
         }
+        // Re-map the device clock for this run's trigger time: the device's
+        // crystal drifts against the host's (tens of ppm) over a long
+        // session. Without a reply, the mapping from open stands.
+        self.map_clock().map_err(StartError::Device)?;
         let started = self.t.now();
         let seq = self.send(msg).map_err(StartError::Device)?;
         self.st.run = Some(Run::new(kind, seq, started));
@@ -1104,7 +1158,10 @@ impl<T: Transport> UsbDevice<T> {
 
     /// Poll `GetStatus` when nothing has arrived for a while, and end the
     /// run when the device stops answering.
-    fn liveness(&mut self) -> Result<(), DeviceError> {
+    ///
+    /// `may_send` is false for a non-blocking poll (`wait(0)`), which must
+    /// not spend a write timeout on a status request.
+    fn liveness(&mut self, may_send: bool) -> Result<(), DeviceError> {
         let now = self.t.now();
         if let Some((_, sent)) = self.st.poll {
             if now.saturating_sub(sent) < REPLY_TIMEOUT {
@@ -1123,7 +1180,7 @@ impl<T: Transport> UsbDevice<T> {
                 return Ok(());
             }
         }
-        if now.saturating_sub(self.st.last_rx) >= LIVENESS_IDLE {
+        if may_send && now.saturating_sub(self.st.last_rx) >= LIVENESS_IDLE {
             // A poll whose write fails still counts as sent: it gets no
             // reply, so it counts as unanswered.
             let seq = self.tx_seq;
@@ -1226,7 +1283,7 @@ impl<T: Transport> Device for UsbDevice<T> {
                 if self.st.dead.is_some() {
                     break;
                 }
-                match self.liveness() {
+                match self.liveness(!timeout.is_zero()) {
                     // A poll that could not be written counts as
                     // unanswered; a lost device ended the run.
                     Ok(()) | Err(DeviceError::Timeout(_)) => {}

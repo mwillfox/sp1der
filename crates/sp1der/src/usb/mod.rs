@@ -26,14 +26,46 @@ pub mod nusb_transport;
 mod tests;
 pub mod transport;
 
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
+
 pub use backend::{SelfTestError, UsbDevice, hz_text};
 pub use nusb_transport::NusbTransport;
+
+/// Environment variable that turns USB access off: with it set (to
+/// anything but empty or `0`), [`open`] fails at once without touching
+/// USB. The CLI tests set it, so `cargo test` never opens an analyzer that
+/// happens to be attached.
+pub const NO_USB_ENV: &str = "SP1DER_NO_USB";
+
+/// The longest listing, opening and claiming the device may take. These
+/// `nusb` calls take no timeout, so they run on a helper thread.
+pub const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Find the analyzer (by serial number, or the only one attached), open it
 /// and run the open sequence.
 pub fn open(serial: Option<&str>) -> Result<UsbDevice<NusbTransport>, String> {
-    let candidate = nusb_transport::select(nusb_transport::list()?, serial)?;
-    let label = candidate.label();
-    let transport = NusbTransport::open(&candidate)?;
+    if std::env::var_os(NO_USB_ENV).is_some_and(|v| !v.is_empty() && v != "0") {
+        return Err(format!(
+            "USB access is turned off ({NO_USB_ENV} is set); use --sim or --sim-replay FILE"
+        ));
+    }
+    let serial = serial.map(str::to_string);
+    let (tx, rx) = mpsc::channel();
+    // If the OS never answers, the thread is left behind; the process
+    // exits after reporting the error.
+    thread::spawn(move || {
+        let r = nusb_transport::list()
+            .and_then(|c| nusb_transport::select(c, serial.as_deref()))
+            .and_then(|c| NusbTransport::open(&c).map(|t| (c.label(), t)));
+        let _ = tx.send(r);
+    });
+    let (label, transport) = rx.recv_timeout(OPEN_TIMEOUT).map_err(|_| {
+        format!(
+            "the OS did not list or open the analyzer within {}s",
+            OPEN_TIMEOUT.as_secs()
+        )
+    })??;
     UsbDevice::open(transport).map_err(|e| format!("analyzer {label}: {e}"))
 }

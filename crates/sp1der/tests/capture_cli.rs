@@ -15,6 +15,8 @@ fn fixture(name: &str) -> PathBuf {
 
 fn sp1der(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_sp1der"))
+        // Never open an analyzer that happens to be attached.
+        .env("SP1DER_NO_USB", "1")
         .args(args)
         .output()
         .expect("run sp1der")
@@ -261,15 +263,13 @@ fn info_and_device_selection() {
     let run = sp1der(&["info", "--sim-replay", src.to_str().unwrap()]);
     assert!(stdout(&run).contains("detail: replay of \"synthetic seed=1\", 60 records"));
 
-    // Without --sim, the USB analyzer is used. With none attached (as in
-    // CI), the error points at the simulator and the setup docs.
+    // Without --sim, the USB analyzer is used. The tests turn USB off
+    // (SP1DER_NO_USB), so an attached analyzer is never opened.
     let run = sp1der(&["info"]);
-    if !run.status.success() {
-        assert_eq!(run.status.code(), Some(1));
-        let err = stderr(&run);
-        assert!(err.contains("--sim"), "{err}");
-        assert!(err.contains("docs/dev-environment.md"), "{err}");
-    }
+    assert_eq!(run.status.code(), Some(1));
+    let err = stderr(&run);
+    assert!(err.contains("USB access is turned off"), "{err}");
+    assert!(err.contains("--sim"), "{err}");
     let run = sp1der(&["info", "--sim", "--device", "X"]);
     assert_eq!(run.status.code(), Some(2));
 

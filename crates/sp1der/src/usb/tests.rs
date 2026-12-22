@@ -284,7 +284,13 @@ fn a_seq_gap_becomes_an_overflow_record_at_that_point() {
         })
     );
     assert_eq!(txs(&records).len(), 2);
-    assert_eq!((p.overflows, p.overflows_unknown_count), (1, 1));
+    // Finished counts 2 transactions and both arrived: the lost frames
+    // held no transactions, so the loss is no longer of unknown size.
+    assert_eq!(
+        (p.overflows, p.overflows_unknown_count, p.lost_transactions),
+        (1, 0, 0)
+    );
+    assert!(dev.damage_notes()[1].contains("0 transactions did not arrive"));
     // The capture still completed; the overflow says data was lost.
     assert!(p.state == CaptureState::Finished(CaptureEnd::Complete(StopReason::MaxTransactions)));
     assert!(dev.damage_notes()[0].contains("2 frames lost"));
@@ -301,9 +307,25 @@ fn lost_transactions_are_counted_from_finished() {
         mock::tx(400, &[4], &[]),
         mock::end(FinishReason::LIMIT, 4),
     ]);
-    let (_, p, records) = capture(cfg, Trigger::Immediate);
+    let (dev, p, records) = capture(cfg, Trigger::Immediate);
     assert_eq!(p.overflows, 2);
     assert_eq!(p.lost_transactions, 2);
+    // One loss: the unknown-count record at the gap is settled by the
+    // count from Finished, so the summary does not read "2 plus more".
+    assert_eq!(p.overflows_unknown_count, 0);
+    assert!(
+        dev.damage_notes().iter().any(|n| n.contains(
+            "2 transactions did not arrive, including those at the earlier damage points"
+        )),
+        "{:?}",
+        dev.damage_notes()
+    );
+    assert!(
+        p.line().contains("OVERFLOW records=2 lost=2"),
+        "{}",
+        p.line()
+    );
+    assert!(!p.line().contains("unknown"), "{}", p.line());
     assert_eq!(
         records.last(),
         Some(&Record::Overflow(OverflowRecord {
@@ -585,6 +607,93 @@ fn self_test_refusals_are_verbatim() {
         // Nothing is armed after a refusal.
         assert_eq!(dev.wait(secs(1)), Err(DeviceError::NotArmed));
     }
+}
+
+#[test]
+fn an_unfinished_capture_keeps_unknown_counts() {
+    let mut cfg = Config::default();
+    cfg.capture = stream([
+        vec![mock::triggered(1)],
+        mock::tx(10, &[1], &[]),
+        vec![Step::Lose(1)],
+        mock::tx(20, &[2], &[]),
+    ]);
+    let mut dev = open(cfg);
+    dev.arm(&CaptureRequest::new(Trigger::Immediate, secs(5)))
+        .unwrap();
+    let p = dev.wait(Duration::from_millis(10)).unwrap();
+    assert_eq!(p.state, CaptureState::Capturing);
+    assert_eq!((p.overflows, p.overflows_unknown_count), (1, 1));
+}
+
+#[test]
+fn sequence_numbers_wrap() {
+    let mut steps = vec![mock::triggered(1)];
+    for i in 0..40u64 {
+        steps.extend(mock::tx(i * 10, &[i as u8], &[]));
+    }
+    steps.extend(mock::end(FinishReason::LIMIT, 40));
+    let cfg = Config {
+        first_seq: 0xFFF0,
+        capture: steps,
+        ..Config::default()
+    };
+    let mut dev = UsbDevice::open_with_seq(MockFirmware::new(cfg), 0xFFFE).unwrap();
+    for _ in 0..3 {
+        dev.arm(&CaptureRequest::new(Trigger::Immediate, secs(5)))
+            .unwrap();
+        let (p, records) = run_to_end(&mut dev);
+        assert_eq!(txs(&records).len(), 40);
+        assert_eq!(p.overflows, 0, "{:?}", dev.damage_notes());
+    }
+    // The host's seq wrapped too, and every reply still matched.
+    assert!(dev.transport().received.iter().any(|(s, _)| *s < 0x10));
+}
+
+#[test]
+fn a_zero_wait_never_blocks_on_a_status_poll() {
+    let mut cfg = Config::default();
+    cfg.capture = vec![mock::triggered(1)];
+    let mut dev = open(cfg);
+    dev.arm(&CaptureRequest::new(Trigger::CsFall(None), secs(60)))
+        .unwrap();
+    dev.wait(secs(1)).unwrap();
+    // Quiet for longer than the liveness interval, then polls only.
+    let polls = dev.transport().count(host_type::GET_STATUS);
+    dev.transport_mut().advance(LIVENESS_IDLE * 2);
+    for _ in 0..10 {
+        dev.wait(Duration::ZERO).unwrap();
+    }
+    assert_eq!(dev.transport().count(host_type::GET_STATUS), polls);
+}
+
+#[test]
+fn a_write_timeout_resyncs_the_next_frame() {
+    // Writes 0-2 are the open sequence; write 3 (the GetStatus before an
+    // arm) times out half sent.
+    let cfg = Config {
+        write_timeout_at: Some(3),
+        ..Config::default()
+    };
+    let mut dev = open(cfg);
+    let err = dev
+        .arm(&CaptureRequest::new(Trigger::CsFall(None), secs(5)))
+        .unwrap_err();
+    assert!(matches!(err, DeviceError::Timeout(_)), "{err}");
+    dev.arm(&CaptureRequest::new(Trigger::CsFall(None), secs(5)))
+        .unwrap();
+    // The GetStatus after the timeout did not merge with the torn frame.
+    assert_eq!(dev.transport().count(host_type::GET_STATUS), 2);
+}
+
+#[test]
+fn hz_text_never_prints_an_empty_fraction() {
+    use super::backend::hz_text;
+    assert_eq!(hz_text(27_000_000), "27MHz");
+    assert_eq!(hz_text(27_000_100), "27MHz");
+    assert_eq!(hz_text(1_500_000), "1.5MHz");
+    assert_eq!(hz_text(1_234), "1.234kHz");
+    assert_eq!(hz_text(999), "999Hz");
 }
 
 #[test]

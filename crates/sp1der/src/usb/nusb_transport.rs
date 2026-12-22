@@ -3,6 +3,11 @@
 //! The capture interface is found by its class triple
 //! (`sp1der_proto::usb::is_capture_interface`), never by interface number,
 //! so it never collides with the CMSIS-DAP interface of the same device.
+//!
+//! Bounded waits (hard rule 6): reads and writes wait at most their
+//! timeout. Listing, opening and claiming are `nusb` calls without a
+//! timeout; [`super::open`] runs them on a helper thread and gives up after
+//! [`super::OPEN_TIMEOUT`].
 
 use std::time::{Duration, Instant};
 
@@ -21,7 +26,15 @@ const IN_TRANSFER_LEN: usize = 4096;
 /// Bulk IN transfers kept queued with the OS at all times, so the host
 /// controller keeps taking the device's packets between [`Transport::read`]
 /// calls. The firmware drops a frame the host does not take within 250 ms.
-const IN_QUEUE: usize = 8;
+/// Each transfer ends at a frame boundary, so this is how many frames the
+/// host buffers while nobody reads: 32 frames, up to 64 KiB, about 65 ms of
+/// a full-speed stream at its fastest, more when frames are small. Longer
+/// pauses still lose data, reported as overflow.
+const IN_QUEUE: usize = 32;
+
+/// After a cancelled write, how long to wait for the cancellation to
+/// complete before giving up on the endpoint.
+const CANCEL_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Where to look when no analyzer is found.
 const HINT: &str = "see docs/dev-environment.md (udev rules, and usbipd under WSL2)";
@@ -187,9 +200,23 @@ fn transfer_error(e: TransferError) -> TransportError {
 
 impl Transport for NusbTransport {
     fn write(&mut self, bytes: &[u8], timeout: Duration) -> Result<(), TransportError> {
-        let done = self
-            .ep_out
-            .transfer_blocking(bytes.to_vec().into(), timeout);
+        // Not `transfer_blocking`: after a cancel it waits for the
+        // cancellation with no bound. Here every wait has one.
+        if self.ep_out.pending() > 0 {
+            // A write cancelled earlier has still not come back.
+            match self.ep_out.wait_next_complete(timeout) {
+                Some(_) => {}
+                None => return Err(TransportError::WriteTimeout),
+            }
+        }
+        self.ep_out.submit(bytes.to_vec().into());
+        let Some(done) = self.ep_out.wait_next_complete(timeout) else {
+            self.ep_out.cancel_all();
+            // Collect it if the cancellation completes soon; if not, the
+            // next write waits for it first.
+            let _ = self.ep_out.wait_next_complete(CANCEL_TIMEOUT);
+            return Err(TransportError::WriteTimeout);
+        };
         match done.status {
             Ok(()) => Ok(()),
             Err(TransferError::Cancelled) => Err(TransportError::WriteTimeout),
