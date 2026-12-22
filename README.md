@@ -47,7 +47,8 @@ flowchart LR
 ## License
 
 - **Code:** MIT. See [LICENSE](LICENSE).
-- **Hardware and enclosure design files** (`hardware/`, `enclosure/`): CERN-OHL-S-2.0 is planned. The license text is added alongside the first design files; until then, nothing in this repo is under it.
+- **Hardware design files** (`hardware/`): CERN-OHL-S-2.0. See [hardware/LICENSE](hardware/LICENSE).
+- **Enclosure design files** (`enclosure/`): CERN-OHL-S-2.0 is planned, with the license text added alongside the first files.
 
 ## Disclaimer
 

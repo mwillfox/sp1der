@@ -25,3 +25,11 @@ rustc-ice-*.txt
 
 # Claude Code worktrees (per-issue isolated checkouts)
 .claude/worktrees/
+
+# KiCad: per-user view state, backups, lock files, and the fab outputs export.sh makes
+*.kicad_prl
+*-backups/
+fp-info-cache
+*.lck
+hardware/*/fab/
+hardware/*/*-fab.zip

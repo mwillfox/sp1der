@@ -76,9 +76,9 @@ The estimates assume a 486 MHz CPU and roughly 50 to 100 ns per uncached EXI reg
 
 ## SP1 connector pinout
 
-`secondary`. The pin table below agrees with [Hardwarebook](http://www.hardwarebook.info/GameCube_Serial_Port), a [gc-forever thread quoting YAGCD](https://www.gc-forever.com/forums/viewtopic.php?t=873), and the net list of an open SP1 board, SP1ETH ([sp1eth-pads], [sp1eth-silk]). Continuity-check it on a console before ordering a PCB.
+`secondary`. The pin table below agrees with [Hardwarebook](http://www.hardwarebook.info/GameCube_Serial_Port), a [gc-forever thread quoting YAGCD](https://www.gc-forever.com/forums/viewtopic.php?t=873), and the net lists of two open SP1 boards, SP1ETH ([sp1eth-pads], [sp1eth-silk]) and SD2SP1 ([sd2sp1-pads]). Continuity-check it on a console before ordering a PCB.
 
-**ETH2GC and SD2SP2 are Serial Port 2 boards, not SP1 boards.** Their footprints have 8 contacts, not 12 ([eth2gc-sp2-fp], [sd2sp2-pads]). They can't give SP1's pinout or outline. The SP1 data below comes from two open SP1 boards instead: SP1ETH ([sp1eth-readme]) and SP1-Breakout-PCB ([sp1brk-readme]).
+**ETH2GC and SD2SP2 are Serial Port 2 boards, not SP1 boards.** Their footprints have 8 contacts, not 12 ([eth2gc-sp2-fp], [sd2sp2-pads]). They can't give SP1's pinout or outline. The SP1 data below comes from three open SP1 boards instead: SP1ETH ([sp1eth-readme]), SP1-Breakout-PCB ([sp1brk-readme]) and SD2SP1 ([sd2sp1-readme]).
 
 | Pin | Signal | Use on SP1der |
 | --- | --- | --- |
@@ -97,18 +97,18 @@ Numbering in SP1ETH: odd pins (1, 3, …, 11) sit on the face marked "THIS SIDE 
 
 ### Edge connector geometry
 
-From the SP1ETH KiCad board ([sp1eth-pads], [sp1eth-edge]) and the SP1-Breakout Gerbers ([sp1brk-edge], [sp1brk-cu]). Both boards agree on every number below unless noted. Not yet fit-tested by this project.
+From the SP1ETH KiCad board ([sp1eth-pads], [sp1eth-edge]), the SP1-Breakout Gerbers ([sp1brk-edge], [sp1brk-cu]) and the SD2SP1 KiCad board ([sd2sp1-pads], [sd2sp1-edge]). All three agree on every number below unless noted. SD2SP1's README shows it installed in a console under the stock SP1 cover ([sd2sp1-readme]). Not yet fit-tested by this project.
 
 | Property | Value | Source / notes |
 | --- | --- | --- |
-| Contacts | 12 gold fingers, 6 per face | Both boards |
-| Finger size | 1.5 mm wide, 7.0 mm long | Both boards; same pad size as the SP2 footprints |
-| Pitch | 2.0 mm on each face. The two faces are offset by 1.0 mm, so pin *n* and pin *n*+1 are 1.0 mm apart. | Both boards |
-| Tongue | 13.0 mm wide, 7.0 mm long, 0.6 mm radius on the two tip corners | Both boards |
-| Finger position | Fingers end about 0.6 mm short of the tip. The outermost fingers are 0.25 mm from the tongue's side edges. | Both boards |
-| Side relief | 2.0 mm wide slots beside the tongue. SP1-Breakout: both sides, 7.0 mm deep. SP1ETH: one side, 4.0 mm deep, with a step on the other. | **Disagreement.** The tongue matches; the relief beyond it doesn't. Take the larger relief until a fit test says otherwise. |
-| Board thickness | 1.2 mm | SP1ETH and SP1-Breakout READMEs ([sp1eth-readme], [sp1brk-readme]); the SP2 boards also use 1.2 mm ([eth2gc-sp2-fp], [sd2sp2-thickness]). **Disagreement:** SP1ETH's KiCad stackup says 1.6 mm ([sp1eth-stackup]), probably an unchanged default, since its README says to order 1.2 mm. |
-| Keying | None in the outline. The tongue is symmetric. | Both boards. Orientation is set only by silkscreen. A reversed board would swap the two rows of contacts, so SP1der needs a clear orientation mark and a fit test. |
+| Contacts | 12 gold fingers, 6 per face | All three boards |
+| Finger size | 1.5 mm wide, 7.0 mm long | All three boards; same pad size as the SP2 footprints |
+| Pitch | 2.0 mm on each face. The two faces are offset by 1.0 mm, so pin *n* and pin *n*+1 are 1.0 mm apart. | All three boards |
+| Tongue | 13.0 mm wide, 7.0 mm long, 0.6 mm radius on the two tip corners | All three boards |
+| Finger position | Fingers end about 0.6 mm short of the tip. The outermost fingers are 0.25 mm from the tongue's side edges. | All three boards |
+| Side relief | 2.0 mm wide slots beside the tongue. SP1-Breakout and SD2SP1: both sides, 7.0 mm deep. SP1ETH: one side, 4.0 mm deep, with a step on the other. | **Disagreement.** The tongue matches; the relief beyond it doesn't. Take the larger relief until a fit test says otherwise. |
+| Board thickness | 1.2 mm | SP1ETH and SP1-Breakout READMEs ([sp1eth-readme], [sp1brk-readme]); the SP2 boards also use 1.2 mm ([eth2gc-sp2-fp], [sd2sp2-thickness]). **Disagreement:** SP1ETH's and SD2SP1's KiCad files say 1.6 mm ([sp1eth-stackup], [sd2sp1-stackup]), probably unchanged defaults, since both READMEs say to order 1.2 mm. |
+| Keying | None in the outline. The tongue is symmetric. | All three boards. Orientation is set only by silkscreen. A reversed board swaps the two rows and mirrors them, so board finger *n* meets console pin 13 − *n* (derived from the geometry above). A board that joins pins 7 and 8 then connects 12 V (pin 5) to DO (pin 6). SP1der needs a clear orientation mark, a fit test, and pins 7 and 8 kept apart ([decision 19](decisions.md)). |
 
 ## Open questions
 
@@ -121,7 +121,7 @@ From the SP1ETH KiCad board ([sp1eth-pads], [sp1eth-edge]) and the SP1-Breakout 
 
 ## Sources
 
-Commits used: devkitPro/libogc `d42482259d45`, extremscorner/libogc2 `da2f9460ebde`, emukidid/swiss-gc `651f83e44797`, dolphin-emu/dolphin `c241bf33a3fc`, zeldaret/oot-gc `6e449e1748a0` (matching decompilation of Nintendo's SDK), Bubbagum88/GameCoob-Bios `2ae5914a1acb` (matching decompilation of the PAL 1.0 IPL), silverstee1/SP1ETH `8e2eb3a2a655`, silverstee1/SP1-Breakout-PCB `00c5dade3f69`, webhdx/ETH2GC `73ccf95d9643`, citrus3000psi/SD2SP2 `55e818e0f839`.
+Commits used: devkitPro/libogc `d42482259d45`, extremscorner/libogc2 `da2f9460ebde`, emukidid/swiss-gc `651f83e44797`, dolphin-emu/dolphin `c241bf33a3fc`, zeldaret/oot-gc `6e449e1748a0` (matching decompilation of Nintendo's SDK), Bubbagum88/GameCoob-Bios `2ae5914a1acb` (matching decompilation of the PAL 1.0 IPL), silverstee1/SP1ETH `8e2eb3a2a655`, silverstee1/SP1-Breakout-PCB `00c5dade3f69`, silverstee1/SD2SP1 `442fd9ac55e7`, webhdx/ETH2GC `73ccf95d9643`, citrus3000psi/SD2SP2 `55e818e0f839`.
 
 [ogc-exi-h-chan]: https://github.com/devkitPro/libogc/blob/d42482259d452f9e0743224fa4776bd6a24d4d5e/gc/ogc/exi.h#L62-L79
 [ogc-exi-h-speed]: https://github.com/devkitPro/libogc/blob/d42482259d452f9e0743224fa4776bd6a24d4d5e/gc/ogc/exi.h#L92-L97
@@ -182,6 +182,10 @@ Commits used: devkitPro/libogc `d42482259d45`, extremscorner/libogc2 `da2f9460eb
 [sp1brk-readme]: https://github.com/silverstee1/SP1-Breakout-PCB/blob/00c5dade3f696cabdcb9ae86b9d6d871b6e7365e/README.md
 [sp1brk-edge]: https://github.com/silverstee1/SP1-Breakout-PCB/blob/00c5dade3f696cabdcb9ae86b9d6d871b6e7365e/SP1_BRKOUT_PCB/Gamecube_SP1-Edge_Cuts.gm1
 [sp1brk-cu]: https://github.com/silverstee1/SP1-Breakout-PCB/blob/00c5dade3f696cabdcb9ae86b9d6d871b6e7365e/SP1_BRKOUT_PCB/Gamecube_SP1-F_Cu.gtl
+[sd2sp1-readme]: https://github.com/silverstee1/SD2SP1/blob/442fd9ac55e734f00689459968a0a1eeb7dd8e14/README.md
+[sd2sp1-stackup]: https://github.com/silverstee1/SD2SP1/blob/442fd9ac55e734f00689459968a0a1eeb7dd8e14/Kicad/SD2SP1/SD2SP1.kicad_pcb#L6
+[sd2sp1-pads]: https://github.com/silverstee1/SD2SP1/blob/442fd9ac55e734f00689459968a0a1eeb7dd8e14/Kicad/SD2SP1/SD2SP1.kicad_pcb#L94-L273
+[sd2sp1-edge]: https://github.com/silverstee1/SD2SP1/blob/442fd9ac55e734f00689459968a0a1eeb7dd8e14/Kicad/SD2SP1/SD2SP1.kicad_pcb#L985-L1126
 [eth2gc-sp2-fp]: https://github.com/webhdx/ETH2GC/blob/73ccf95d9643b96449de3cca51309950b3f63b9d/hardware/library/GameCube_SerialPort2_Male.kicad_mod#L12-L33
 [sd2sp2-thickness]: https://github.com/citrus3000psi/SD2SP2/blob/55e818e0f83950d8c1108acba02d504710094a70/V1.2a/gc_sp2.kicad_pcb#L4
 [sd2sp2-pads]: https://github.com/citrus3000psi/SD2SP2/blob/55e818e0f83950d8c1108acba02d504710094a70/V1.2a/gc_sp2.kicad_pcb#L131-L146
