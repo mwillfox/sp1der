@@ -1,6 +1,8 @@
 //! SP1der command-line tool.
 
 mod device_cmd;
+mod selftest;
+mod usb;
 
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Write};
@@ -32,8 +34,9 @@ enum Command {
 
     /// Show what the selected device reports about itself.
     ///
-    /// USB devices are not supported yet: select a simulated device with
-    /// --sim or --sim-replay FILE.
+    /// Uses the attached USB analyzer (--device SERIAL picks one when
+    /// several are attached), or a simulated device with --sim or
+    /// --sim-replay FILE.
     Info(device_cmd::InfoArgs),
 
     /// Arm a capture, wait for it with a timeout, and write a .sp1cap file.
@@ -48,6 +51,20 @@ enum Command {
     /// break), 5 complete but data was lost to overflow (the file holds
     /// everything received, including the overflow records).
     Capture(device_cmd::CaptureArgs),
+
+    /// Run the analyzer's loopback self-test and check the capture bit for
+    /// bit at each generator clock.
+    ///
+    /// The generator drives the capture lines through the self-test
+    /// jumpers. Never run it with the board in a console, or with a DUT
+    /// fitted that is not held in reset. The command first prints an
+    /// operator action and does nothing more until run with
+    /// --confirm-safe. Prints one PASS or FAIL line per clock, with the
+    /// first mismatches. Exit status: 0 all clocks passed, 1 error, 2 usage
+    /// error, 3 at least one clock failed, 4 the firmware refused to start
+    /// (its reason is printed verbatim), 5 not confirmed (--confirm-safe
+    /// missing).
+    Selftest(selftest::SelfTestArgs),
 }
 
 #[derive(clap::Args)]
@@ -109,6 +126,7 @@ fn main() -> ExitCode {
         Command::Decode(args) => run_decode(&args),
         Command::Info(args) => device_cmd::run_info(&args),
         Command::Capture(args) => device_cmd::run_capture(&args),
+        Command::Selftest(args) => selftest::run_selftest(&args),
     }
 }
 

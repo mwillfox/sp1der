@@ -26,6 +26,7 @@ publish = false
 
 [workspace.dependencies]
 sp1der-proto = { path = "crates/sp1der-proto" }
+sp1der-capture = { path = "crates/sp1der-capture" }
 sp1der-core = { path = "crates/sp1der-core" }
 clap = { version = "4.6", features = ["derive"] }
 

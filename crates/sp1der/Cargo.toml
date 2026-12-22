@@ -10,7 +10,12 @@ publish.workspace = true
 
 [dependencies]
 sp1der-core.workspace = true
+sp1der-proto.workspace = true
+# The self-test traffic, regenerated on the host from the seed.
+sp1der-capture.workspace = true
 clap.workspace = true
+# USB access to the analyzer. Host only: sp1der-core stays OS-free.
+nusb = "0.2.9"
 
 [lints]
 workspace = true

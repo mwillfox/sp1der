@@ -261,9 +261,17 @@ fn info_and_device_selection() {
     let run = sp1der(&["info", "--sim-replay", src.to_str().unwrap()]);
     assert!(stdout(&run).contains("detail: replay of \"synthetic seed=1\", 60 records"));
 
+    // Without --sim, the USB analyzer is used. With none attached (as in
+    // CI), the error points at the simulator and the setup docs.
     let run = sp1der(&["info"]);
-    assert_eq!(run.status.code(), Some(1));
-    assert!(stderr(&run).contains("USB devices are not supported yet"));
+    if !run.status.success() {
+        assert_eq!(run.status.code(), Some(1));
+        let err = stderr(&run);
+        assert!(err.contains("--sim"), "{err}");
+        assert!(err.contains("docs/dev-environment.md"), "{err}");
+    }
+    let run = sp1der(&["info", "--sim", "--device", "X"]);
+    assert_eq!(run.status.code(), Some(2));
 
     let out = TempOut::new("usage");
     for bad in [
@@ -403,4 +411,31 @@ fn output_must_not_be_the_replay_input_or_a_directory() {
     let run = sp1der(&["capture", "--sim", "-o", dir.to_str().unwrap()]);
     assert_eq!(run.status.code(), Some(2), "{}", stderr(&run));
     assert!(stderr(&run).contains("is a directory"));
+}
+
+#[test]
+fn selftest_needs_the_operator_confirmation_first() {
+    // Without --confirm-safe nothing is sent to any device: the command
+    // prints the operator action and stops (hard rule 1).
+    for dut in ["none", "reset"] {
+        let run = sp1der(&["selftest", "--dut", dut]);
+        assert_eq!(run.status.code(), Some(5), "{}", stderr(&run));
+        let text = stdout(&run);
+        assert!(
+            text.starts_with("operator action: kind=confirm_bench_setup required=yes"),
+            "{text}"
+        );
+        assert!(text.contains("not in a console"), "{text}");
+        assert!(text.contains("Never run the self-test with the board in a console"));
+        assert!(stderr(&run).contains("--confirm-safe"));
+        assert!(text.lines().count() <= 4, "{text}");
+    }
+    for bad in [
+        &["selftest", "--clock", "0Hz"][..],
+        &["selftest", "--transactions", "0"],
+        &["selftest", "--dut", "maybe"],
+        &["selftest", "--sim"],
+    ] {
+        assert_eq!(sp1der(bad).status.code(), Some(2), "{bad:?}");
+    }
 }
