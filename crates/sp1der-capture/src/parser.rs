@@ -16,7 +16,20 @@
 //!
 //! The caller hands the parser events only when it asks ([`Poll::NeedEvent`]),
 //! so events queue in the caller's storage, in step with the sampler
-//! words, and never in the parser.
+//! words, and never in the parser. [`crate::stream::Pump`] is the caller
+//! the firmware uses.
+//!
+//! **Settling.** A marker only arrives with the next window's samples, so
+//! on its own the parser could close a window, or emit a window with no
+//! clock edges, only at a later marker. When the caller has caught up, it
+//! flushes the sampler and reports a [`SettlePoint`]: how many events and
+//! words were complete at the flush, and whether the sampler was waiting to
+//! mark a window (it had taken the window's first flagged sample but not
+//! the second). With that the parser closes the open window at its
+//! deassert, emits clockless windows, and attributes the sample of a
+//! window with a single clock edge, without waiting for a marker. So runs
+//! of clockless windows never pile up in the event queue, and trailing
+//! ones are emitted.
 //!
 //! **Consistency checks.** Pairing by order can slip if a marker and an
 //! event disagree (see the limits below). The parser checks every pairing
@@ -24,20 +37,36 @@
 //! assert event before it, an assert event later than the word holding its
 //! marker, or a marker whose second held sample has CS deasserted. The
 //! caller then restarts both streams together and reports an overflow.
-//! These checks catch most slips, not all (see the limits below).
+//!
+//! **Ambiguous windows.** The watcher flags a window as empty when the
+//! sampler has not cleared the window flag by the deassert. That is also
+//! the case for a window with a single clock edge: the sampler has taken
+//! one sample and puts the marker after the next one, which belongs to the
+//! next window. A settle point tells the two apart (the sampler is waiting
+//! to mark). Without one, at a marker, the parser cannot: an empty-flagged
+//! window followed by the marker's window may have lent its one bit to it.
+//! The parser then reports a loss ([`Out::Overflow`]) before either
+//! window's records, and drops both transactions; their edge records are
+//! still emitted, because the event times are exact.
+//!
+//! A window with two clock edges whose deassert beats the sampler clearing
+//! the flag is flagged empty too, but it has its own marker, so the marker
+//! the parser pairs with the next window is really this one's. That next
+//! window then gets no sample of its own before the next marker, which a
+//! real window of three or more edges always does. The parser checks this
+//! and returns [`Desync::AmbiguousShift`] instead of pairing every later
+//! window one off.
 //!
 //! Known limits, to settle in M1 and M4:
 //! - A window whose first clock edge comes within about 4 system clocks
 //!   (27 ns at 150 MHz) of its assert edge gets its marker one sample late,
 //!   and its first bit is put in the previous window.
-//! - A window with a single clock edge cannot be marked correctly. If
-//!   another window follows with no CS-deasserted clock edge between them,
-//!   the first window comes out empty and its bit is prepended to the next
-//!   window, with no desync reported. The same can happen when a deassert
-//!   lands within about 3 system clocks of a window's second edge.
-//! - Windows with no clock edges are consumed only at a later marker, so a
-//!   long run of them can fill the event queue, and empty windows after the
-//!   last marker are not emitted.
+//! - A clockless or single-edge window directly followed by another window,
+//!   with no settle point between them, is reported as a loss, as above,
+//!   even when it really was clockless.
+//! - The shift check above also fires (a desync, so a restart) when the
+//!   window after an empty-flagged one really has only one or two clock
+//!   edges.
 //! - Clock edges with CS deasserted (other devices on the shared lines) are
 //!   counted and dropped; transactions framed by clock gaps
 //!   (`ChipSelect::NONE`) are not produced yet.
@@ -49,7 +78,7 @@
 //! [`programs::MARKER`]: crate::programs::MARKER
 
 use heapless::Deque;
-use sp1der_proto::{EdgeRecord, RecordRef, Signal, TransactionHeader, tx_flags};
+use sp1der_proto::{EdgeRecord, OverflowRecord, RecordRef, Signal, TransactionHeader, tx_flags};
 
 use crate::exi;
 use crate::programs::{
@@ -78,7 +107,8 @@ pub struct CsEvent {
     pub count: u32,
     /// Deassert edge (else assert).
     pub deassert: bool,
-    /// Deassert of a window in which no clock edge was sampled.
+    /// Deassert of a window in which the sampler did not clear the window
+    /// flag: no clock edge, or a single one (see the module docs).
     pub empty: bool,
     /// Device time when the event reached the CPU, in nanoseconds since the
     /// state machines (re)started. Resolves counter wraps.
@@ -108,6 +138,9 @@ pub enum Out {
     /// A transaction. Its bytes are borrowed with [`Parser::transaction`]
     /// until the next call to [`Parser::poll`].
     Transaction(TransactionHeader),
+    /// Data could not be attributed here: send an overflow record. The
+    /// streams are still in step, so the parser carries on.
+    Overflow(OverflowRecord),
 }
 
 /// Why markers and events could not be paired.
@@ -120,6 +153,11 @@ pub enum Desync {
     AssertAfterMarker,
     /// A marker followed a sample with CS deasserted.
     ShortWindow,
+    /// The window opened after an empty-flagged one got no sample of its
+    /// own before the next marker: the empty-flagged window had its own
+    /// marker after all (its deassert raced the sampler clearing the flag),
+    /// so markers and windows are one apart.
+    AmbiguousShift,
 }
 
 /// Why [`Parser::poll`] stopped.
@@ -146,6 +184,22 @@ pub enum TriggerMode {
     CsAssert,
 }
 
+/// The state of both streams at a moment when the sampler was flushed and
+/// took no sample, for [`Parser::mark_settle`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct SettlePoint {
+    /// Events that had reached the caller's queue before the flush and
+    /// were not handed to the parser yet. Every sample taken before them
+    /// is in the flushed words.
+    pub events: u32,
+    /// Sampler words up to and including the flush, not fed yet.
+    pub words: u32,
+    /// The sampler was waiting to mark a window: it had seen the window
+    /// flag on its newest sample and not taken the next one.
+    pub marker_pending: bool,
+}
+
 /// Error and drop counters, for logs and for M1.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
@@ -170,8 +224,19 @@ struct Sample {
 #[derive(Debug, Clone, Copy)]
 struct Window {
     start_ns: u64,
-    /// Started before the capture: drop it.
+    /// Not recorded: started before the capture or the trigger, or
+    /// ambiguous (see the module docs).
     dropped: bool,
+}
+
+/// A settle point being applied: what is left of it.
+#[derive(Debug, Clone, Copy)]
+struct Settle {
+    /// Settled events not consumed yet, from the front of the lookahead.
+    events: usize,
+    /// Settled words not fed yet.
+    words: u32,
+    marker_pending: bool,
 }
 
 /// The protocol capture parser. One per capture; see the module docs.
@@ -194,6 +259,21 @@ pub struct Parser {
     held: Deque<Sample, 2>,
     open: Option<Window>,
     start_pending: Option<Deque<Sample, 2>>,
+    settle: Option<Settle>,
+    /// A settle point attributed the sampler's pending sample to a
+    /// window, so the sampler still owes that window's marker. It comes
+    /// after the next sample, which starts the next window, if any.
+    stale_marker: bool,
+    /// The window being started is the one after a stale marker: the
+    /// empty-flagged windows before it are known to be clockless.
+    stale_start: bool,
+    /// The marker being resolved came after an empty-flagged window.
+    ambiguous: bool,
+    /// ... and the loss has been reported.
+    ambiguous_reported: bool,
+    /// The open window was opened after an empty-flagged one: CS-asserted
+    /// samples it got after the held ones (saturating).
+    ambiguous_samples: Option<u8>,
     queue: Deque<Out, 8>,
     clear_on_poll: bool,
     out: [u8; TX_BYTES],
@@ -222,6 +302,12 @@ impl Parser {
             held: Deque::new(),
             open: None,
             start_pending: None,
+            settle: None,
+            stale_marker: false,
+            stale_start: false,
+            ambiguous: false,
+            ambiguous_reported: false,
+            ambiguous_samples: None,
             queue: Deque::new(),
             clear_on_poll: false,
             out: [0; TX_BYTES],
@@ -256,8 +342,9 @@ impl Parser {
 
     /// Start a new stream segment after data loss: the caller restarted
     /// both state machines `base_ns` nanoseconds after they first started,
-    /// with empty FIFOs and buffers. Drops the open window, held samples
-    /// and events. Queued records are kept.
+    /// with empty FIFOs and buffers (or, once the capture has stopped,
+    /// dropped everything unread). Drops the open window, held samples and
+    /// events. Queued records are kept.
     pub fn resync(&mut self, base_ns: u64) {
         self.base_ns = base_ns;
         self.extra_cycles = 0;
@@ -267,6 +354,12 @@ impl Parser {
         self.held.clear();
         self.open = None;
         self.start_pending = None;
+        self.settle = None;
+        self.stale_marker = false;
+        self.stale_start = false;
+        self.ambiguous = false;
+        self.ambiguous_reported = false;
+        self.ambiguous_samples = None;
         self.clear_on_poll = false;
         self.clear_bytes();
     }
@@ -290,14 +383,44 @@ impl Parser {
         self.exhausted = true;
     }
 
-    /// Whether a window is open and its deassert event is the only event,
-    /// so it can be closed once the sampler is flushed. Only meaningful
-    /// right after [`Parser::events_exhausted`].
-    pub fn window_ending(&self) -> bool {
+    /// Whether a settle point could let the parser make progress: a window
+    /// is open, or events are waiting in its lookahead. (The caller also
+    /// checks its own queue.)
+    pub fn wants_settle(&self) -> bool {
+        self.open.is_some() || !self.events.is_empty()
+    }
+
+    /// Whether a window is open (its deassert not consumed yet).
+    pub fn window_open(&self) -> bool {
         self.open.is_some()
-            && self.start_pending.is_none()
-            && self.events.len() == 1
-            && self.events.front().is_some_and(|e| e.deassert)
+    }
+
+    /// Whether the newest event in the lookahead is a deassert, or `None`
+    /// if the lookahead is empty.
+    pub fn newest_is_deassert(&self) -> Option<bool> {
+        self.events.back().map(|e| e.deassert)
+    }
+
+    /// Whether the parser holds input it has not finished with: a word
+    /// part way, a marker being resolved, events, or records to return.
+    /// (An open window is not counted: [`Parser::finish`] closes it.)
+    pub fn has_unread(&self) -> bool {
+        self.nibbles_left != 0
+            || self.start_pending.is_some()
+            || !self.events.is_empty()
+            || !self.queue.is_empty()
+    }
+
+    /// Apply a settle point, taken when [`Poll::NeedWord`] had no word to
+    /// give. Once the parser has been fed `p.words` more words, it uses the
+    /// settled events to close windows (see the module docs). Any word fed
+    /// after those cancels it.
+    pub fn mark_settle(&mut self, p: SettlePoint) {
+        self.settle = Some(Settle {
+            events: self.events.len() + p.events as usize,
+            words: p.words,
+            marker_pending: p.marker_pending,
+        });
     }
 
     /// Give the parser the next sampler word, read at `read_ns` (since the
@@ -307,6 +430,13 @@ impl Parser {
         self.word_read_ns = read_ns;
         self.nibbles_left = 8;
         self.exhausted = false;
+        if let Some(s) = &mut self.settle {
+            match s.words.checked_sub(1) {
+                Some(w) => s.words = w,
+                // A word newer than the settle point.
+                None => self.settle = None,
+            }
+        }
     }
 
     /// The transaction just returned by [`Poll::Out`]`(`[`Out::Transaction`]`)`.
@@ -344,6 +474,13 @@ impl Parser {
                 continue;
             }
             if self.nibbles_left == 0 {
+                if self.settle.is_some_and(|s| s.words == 0) {
+                    match self.settle_step() {
+                        Step::Again => continue,
+                        Step::NeedEvent => return Poll::NeedEvent,
+                        Step::Done | Step::Desync(_) => self.settle = None,
+                    }
+                }
                 return Poll::NeedWord;
             }
             let nibble = (self.word & 0xF) as u8;
@@ -352,17 +489,6 @@ impl Parser {
             if let Err(d) = self.nibble(nibble) {
                 return Poll::Desync(d);
             }
-        }
-    }
-
-    /// Close the open window at its deassert event, after the caller
-    /// flushed the sampler and fed every word up to the flush (see
-    /// [`Parser::window_ending`]).
-    pub fn close_window(&mut self) {
-        self.commit_held();
-        self.finish_window();
-        if let Some(e) = self.events.pop_front() {
-            self.edge_out(e, exi::CS_DEASSERT_EDGE);
         }
     }
 
@@ -386,9 +512,17 @@ impl Parser {
             }
             let _ = self.held.push_back(sample);
         } else if nibble == MARKER {
-            // The marker follows the window's second sample. Its first is
-            // the oldest held sample; a deasserted sample in front of the
-            // marker means a window too short to mark.
+            let stale = core::mem::take(&mut self.stale_marker);
+            if stale && !self.held.back().is_some_and(|s| s.cs) {
+                // The marker owed to a window already closed at a settle
+                // point, after an idle sample: no window starts here.
+                self.commit_held();
+                return Ok(());
+            }
+            // The marker follows the window's second sample (after a stale
+            // marker, its first). Its first is the oldest held sample; a
+            // deasserted sample in front of the marker means a window too
+            // short to mark.
             if self.held.back().is_some_and(|s| !s.cs) {
                 return Err(Desync::ShortWindow);
             }
@@ -404,6 +538,7 @@ impl Parser {
                     self.counters.idle_samples += 1;
                 }
             }
+            self.stale_start = stale;
             self.start_pending = Some(window);
         } else if nibble != 0 {
             self.counters.late_samples += 1;
@@ -416,6 +551,13 @@ impl Parser {
         // Close the window before it first: the next window's bytes go in
         // the same buffers, so its transaction must be sent first.
         if self.open.is_some() {
+            // A window opened after an empty-flagged one that got no
+            // sample of its own: its marker was the empty-flagged window's
+            // own (see `Desync::AmbiguousShift`), and this marker is its.
+            // Every pairing from here would be one window off.
+            if self.ambiguous_samples.take() == Some(0) {
+                return Step::Desync(Desync::AmbiguousShift);
+            }
             self.finish_window();
             return Step::Again;
         }
@@ -428,53 +570,223 @@ impl Parser {
         };
         if e.deassert {
             // The end of an earlier window.
-            self.events.pop_front();
+            self.pop_event();
             self.edge_out(e, exi::CS_DEASSERT_EDGE);
             return Step::Again;
         }
-        // An assert. Look at the event after it, to tell a window with no
-        // clock edges from this marker's window.
+        // An assert. Look at the event after it, to tell an empty-flagged
+        // window from this marker's window.
         if self.events.len() < 2 && !self.take_exhausted() {
             return Step::NeedEvent;
         }
-        self.events.pop_front();
-        let raw = self.take_ns(e);
-        let dropped = started_before_capture(e);
-        let triggered = !dropped && self.try_trigger(raw);
-        if let Some(next) = self.events.front().copied()
+        if let Some(next) = self.events.get(1).copied()
             && next.deassert
             && next.empty
         {
-            // A window with no clock edges; this marker is for a later one.
-            self.events.pop_front();
-            let end = self.take_ns(next);
-            if let (true, Some(t0)) = (triggered, self.t0_ns) {
-                let start = raw.saturating_sub(t0);
-                self.edge_at(start, exi::CS_ASSERT_EDGE);
-                self.tx_out(start, 0);
-                self.edge_at(end.saturating_sub(t0), exi::CS_DEASSERT_EDGE);
+            // An empty-flagged window; this marker is for a later one. It
+            // is clockless only if a stale marker says the sampler was
+            // still waiting on an earlier window; otherwise it may have had
+            // one clock edge, whose sample is held for the marker's window.
+            self.pop_event();
+            self.pop_event();
+            if self.stale_start {
+                self.emit_empty(e, next);
+            } else {
+                self.ambiguous = true;
+                self.emit_ambiguous(e, next);
             }
             return Step::Again;
         }
+        self.pop_event();
+        let raw = self.take_ns(e);
+        let dropped = started_before_capture(e);
+        let triggered = !dropped && self.try_trigger(raw);
         // This marker's window. Its assert must come before the word that
         // holds the marker was read.
         if raw > self.base_ns + self.word_read_ns + PAIRING_SLACK_NS {
             return Step::Desync(Desync::AssertAfterMarker);
         }
         let start = raw.saturating_sub(self.t0_ns.unwrap_or(raw));
+        let ambiguous = core::mem::take(&mut self.ambiguous);
+        let reported = core::mem::take(&mut self.ambiguous_reported);
+        self.stale_start = false;
+        if ambiguous && triggered && !reported {
+            self.lost_at(start);
+        }
         if triggered {
             self.edge_at(start, exi::CS_ASSERT_EDGE);
         }
         // A window in progress when the capture started, or before the
-        // trigger, is not recorded and not counted as lost.
+        // trigger, is not recorded and not counted as lost. An ambiguous
+        // one is reported above.
         self.open = Some(Window {
             start_ns: start,
-            dropped: !triggered,
+            dropped: !triggered || ambiguous,
         });
         for s in held {
             self.commit(*s);
         }
+        if ambiguous {
+            // Count the samples after the held ones: a real window behind
+            // an empty-flagged one gets some before the next marker.
+            self.ambiguous_samples = Some(0);
+        }
         Step::Done
+    }
+
+    /// One step of applying the settle point: close the open window at its
+    /// deassert, or emit the first settled window if it is complete and
+    /// empty-flagged. `Done` when nothing more can be settled.
+    fn settle_step(&mut self) -> Step {
+        let Some(s) = self.settle else {
+            return Step::Done;
+        };
+        // A stale marker means the sampler's pending sample is already
+        // attributed: the sampler took nothing since.
+        let pending = s.marker_pending && !self.stale_marker;
+        if pending && !self.held.back().is_some_and(|x| x.cs) {
+            // The sample the sampler is waiting to mark is not here.
+            return Step::Done;
+        }
+        let e = match self.settled(0) {
+            Ev::Got(e) => e,
+            Ev::Need => return Step::NeedEvent,
+            Ev::End => return Step::Done,
+        };
+        if self.open.is_some() {
+            if !e.deassert {
+                return Step::Done;
+            }
+            // Every sample before the deassert is here. The newest one is
+            // a later window's if the sampler is waiting to mark it.
+            let keep = if pending { self.held.pop_back() } else { None };
+            self.commit_held();
+            if let Some(k) = keep {
+                let _ = self.held.push_back(k);
+            }
+            self.finish_window();
+            self.pop_event();
+            self.edge_out(e, exi::CS_DEASSERT_EDGE);
+            return Step::Again;
+        }
+        if e.deassert {
+            // The end of a window that was closed without it.
+            self.pop_event();
+            self.edge_out(e, exi::CS_DEASSERT_EDGE);
+            return Step::Again;
+        }
+        let d = match self.settled(1) {
+            Ev::Got(d) => d,
+            Ev::Need => return Step::NeedEvent,
+            Ev::End => return Step::Done,
+        };
+        if !(d.deassert && d.empty) {
+            // A window still in progress (or one whose marker is missing,
+            // which the next marker reports).
+            return Step::Done;
+        }
+        if !pending {
+            // No sample is waiting for a marker, so the window had no
+            // clock edge.
+            self.pop_event();
+            self.pop_event();
+            self.emit_empty(e, d);
+            return Step::Again;
+        }
+        // The sampler is waiting to mark a sample taken after the last
+        // marked window. If this is the last settled window, the sample is
+        // its single clock edge. If more windows follow, the sample could
+        // be any of theirs: leave them to the next marker.
+        match self.settled(2) {
+            Ev::End => {}
+            Ev::Got(_) => return Step::Done,
+            Ev::Need => return Step::NeedEvent,
+        }
+        let sample = self.held.pop_back();
+        self.commit_held();
+        self.pop_event();
+        self.pop_event();
+        let raw = self.take_ns(e);
+        let dropped = started_before_capture(e);
+        let triggered = !dropped && self.try_trigger(raw);
+        let start = raw.saturating_sub(self.t0_ns.unwrap_or(raw));
+        if triggered {
+            self.edge_at(start, exi::CS_ASSERT_EDGE);
+        }
+        self.open = Some(Window {
+            start_ns: start,
+            dropped: !triggered,
+        });
+        if let Some(x) = sample {
+            self.commit(x);
+        }
+        self.finish_window();
+        self.edge_out(d, exi::CS_DEASSERT_EDGE);
+        self.stale_marker = true;
+        Step::Again
+    }
+
+    /// Settled event `i` (0 = the next one the parser will consume).
+    fn settled(&mut self, i: usize) -> Ev {
+        let n = self.settle.map_or(0, |s| s.events);
+        if i >= n {
+            return Ev::End;
+        }
+        match self.events.get(i).copied() {
+            Some(e) => Ev::Got(e),
+            // The caller ran out of events it said it had: stop settling.
+            None if self.take_exhausted() => Ev::End,
+            None => Ev::Need,
+        }
+    }
+
+    /// Consume the front event.
+    fn pop_event(&mut self) {
+        if self.events.pop_front().is_some()
+            && let Some(s) = &mut self.settle
+        {
+            s.events = s.events.saturating_sub(1);
+        }
+    }
+
+    /// Emit a window with no clock edges, from its two events (already
+    /// consumed).
+    fn emit_empty(&mut self, a: CsEvent, d: CsEvent) {
+        let raw = self.take_ns(a);
+        let triggered = !started_before_capture(a) && self.try_trigger(raw);
+        let end = self.take_ns(d);
+        if let (true, Some(t0)) = (triggered, self.t0_ns) {
+            let start = raw.saturating_sub(t0);
+            self.edge_at(start, exi::CS_ASSERT_EDGE);
+            self.tx_out(start, 0, false);
+            self.edge_at(end.saturating_sub(t0), exi::CS_DEASSERT_EDGE);
+        }
+    }
+
+    /// Emit the edges of an empty-flagged window that may have had one
+    /// clock edge (see the module docs), after a loss record the first
+    /// time. Its transaction is not emitted.
+    fn emit_ambiguous(&mut self, a: CsEvent, d: CsEvent) {
+        let raw = self.take_ns(a);
+        let triggered = !started_before_capture(a) && self.try_trigger(raw);
+        let end = self.take_ns(d);
+        if let (true, Some(t0)) = (triggered, self.t0_ns) {
+            let start = raw.saturating_sub(t0);
+            if !self.ambiguous_reported {
+                self.ambiguous_reported = true;
+                self.lost_at(start);
+            }
+            self.edge_at(start, exi::CS_ASSERT_EDGE);
+            self.edge_at(end.saturating_sub(t0), exi::CS_DEASSERT_EDGE);
+        }
+    }
+
+    fn lost_at(&mut self, timestamp_ns: u64) {
+        let _ = self.queue.push_back(Out::Overflow(OverflowRecord {
+            timestamp_ns,
+            // How many transactions were lost is not known.
+            lost: 0,
+        }));
     }
 
     fn take_exhausted(&mut self) -> bool {
@@ -496,9 +808,10 @@ impl Parser {
     }
 
     fn finish_window(&mut self) {
+        self.ambiguous_samples = None;
         if let Some(w) = self.open.take() {
             if !w.dropped {
-                self.tx_out(w.start_ns, self.bits);
+                self.tx_out(w.start_ns, self.bits, self.truncated);
             } else {
                 self.clear_bytes();
             }
@@ -515,6 +828,9 @@ impl Parser {
         if !s.cs {
             self.counters.idle_samples += 1;
             return;
+        }
+        if let Some(n) = &mut self.ambiguous_samples {
+            *n = n.saturating_add(1);
         }
         match self.open {
             Some(Window { dropped: false, .. }) => {}
@@ -539,17 +855,13 @@ impl Parser {
         self.bits += 1;
     }
 
-    fn tx_out(&mut self, start_ns: u64, bits: usize) {
+    fn tx_out(&mut self, start_ns: u64, bits: usize, truncated: bool) {
         let len = bits.div_ceil(8).min(self.max_tx_bytes) as u32;
         let header = TransactionHeader {
             timestamp_ns: start_ns,
             clock_hz: 0,
             cs: exi::SP1_CS,
-            flags: if self.truncated {
-                tx_flags::TRUNCATED
-            } else {
-                0
-            },
+            flags: if truncated { tx_flags::TRUNCATED } else { 0 },
             out_len: len,
             in_len: len,
         };
@@ -601,6 +913,15 @@ enum Step {
     Again,
     NeedEvent,
     Desync(Desync),
+}
+
+/// A settled event, or why there is none.
+enum Ev {
+    Got(CsEvent),
+    /// Settled, but not in the lookahead yet.
+    Need,
+    /// No more settled events.
+    End,
 }
 
 /// Time of an event in nanoseconds since its segment started.
@@ -719,6 +1040,15 @@ mod tests {
             8,
         >,
         edges: heapless::Vec<EdgeRecord, 16>,
+        overflows: u32,
+        order: heapless::Vec<Kind, 32>,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Kind {
+        Edge,
+        Tx,
+        Overflow,
     }
 
     impl Run {
@@ -730,6 +1060,8 @@ mod tests {
                 events: heapless::Deque::new(),
                 txs: heapless::Vec::new(),
                 edges: heapless::Vec::new(),
+                overflows: 0,
+                order: heapless::Vec::new(),
             }
         }
 
@@ -763,6 +1095,13 @@ mod tests {
         }
 
         fn record(&mut self, out: Out) {
+            let kind = match out {
+                Out::Edge(_) => Kind::Edge,
+                Out::Transaction(_) => Kind::Tx,
+                Out::Overflow(_) => Kind::Overflow,
+                Out::Triggered(_) => return,
+            };
+            self.order.push(kind).unwrap();
             match out {
                 Out::Edge(e) => self.edges.push(e).unwrap(),
                 Out::Transaction(h) => {
@@ -773,18 +1112,43 @@ mod tests {
                     let i = heapless::Vec::from_slice(inp).unwrap();
                     self.txs.push((h, o, i)).unwrap();
                 }
+                Out::Overflow(_) => self.overflows += 1,
                 Out::Triggered(_) => {}
             }
         }
 
-        /// Close a window whose deassert is the last event.
+        /// Apply a settle point covering every event not yet handed over,
+        /// with no sample waiting to be marked.
         fn close(&mut self) {
-            self.pull();
-            self.parser.events_exhausted();
-            assert!(self.parser.window_ending());
-            self.parser.close_window();
-            while let Poll::Out(out) = self.parser.poll() {
-                self.record(out);
+            self.settle(false);
+        }
+
+        fn settle(&mut self, marker_pending: bool) {
+            self.parser.mark_settle(SettlePoint {
+                events: self.events.len() as u32,
+                words: 0,
+                marker_pending,
+            });
+            loop {
+                match self.parser.poll() {
+                    Poll::Out(out) => self.record(out),
+                    Poll::NeedEvent => self.pull(),
+                    Poll::NeedWord => return,
+                    Poll::Desync(d) => panic!("{d:?}"),
+                }
+            }
+        }
+
+        fn push_events(&mut self, list: &[(u64, bool, bool)], extra: &mut u64) {
+            for &(ticks, deassert, empty) in list {
+                self.events
+                    .push_back(event(ticks, deassert, empty, *extra, 1_000))
+                    .unwrap();
+                *extra += u64::from(if deassert {
+                    WATCH_DEASSERT_EXTRA_CYCLES
+                } else {
+                    WATCH_ASSERT_EXTRA_CYCLES
+                });
             }
         }
     }
@@ -792,29 +1156,26 @@ mod tests {
     #[test]
     fn two_windows_and_an_empty_one() {
         let mut run = Run::new();
+        let mut extra = 0;
         let mut nibbles = heapless::Vec::<u8, 512>::new();
         nibbles.push(sample(true, true, false)).unwrap(); // idle traffic
         window(&[0xA5, 0x01], &[0x3C, 0xFE], &mut nibbles);
+        // Window 1, then an empty window, settled before window 2 starts.
+        run.push_events(
+            &[
+                (100, false, false),
+                (900, true, false),
+                (1_000, false, false),
+                (1_100, true, true),
+            ],
+            &mut extra,
+        );
+        run.drive(&words(&nibbles), 1_000_000).unwrap();
+        run.close();
+        assert_eq!(run.txs.len(), 2);
+        let mut nibbles = heapless::Vec::<u8, 512>::new();
         window(&[0x42], &[0x24], &mut nibbles);
-        // Events: window 1, an empty window, window 2.
-        let mut extra = 0;
-        for (ticks, deassert, empty) in [
-            (100, false, false),
-            (900, true, false),
-            (1_000, false, false),
-            (1_100, true, true),
-            (2_000, false, false),
-            (2_900, true, false),
-        ] {
-            run.events
-                .push_back(event(ticks, deassert, empty, extra, 1_000))
-                .unwrap();
-            extra += u64::from(if deassert {
-                WATCH_DEASSERT_EXTRA_CYCLES
-            } else {
-                WATCH_ASSERT_EXTRA_CYCLES
-            });
-        }
+        run.push_events(&[(2_000, false, false), (2_900, true, false)], &mut extra);
         run.drive(&words(&nibbles), 1_000_000).unwrap();
         run.close();
         assert_eq!(run.txs.len(), 3);
@@ -829,7 +1190,46 @@ mod tests {
         let (_, o, i) = &run.txs[2];
         assert_eq!((o.as_slice(), i.as_slice()), (&[0x42][..], &[0x24][..]));
         assert_eq!(run.edges.len(), 6);
+        assert_eq!(run.overflows, 0);
         assert_eq!(run.parser.counters.idle_samples, 1);
+    }
+
+    #[test]
+    fn an_unsettled_empty_window_before_a_marked_one_is_a_loss() {
+        // Without a settle point the parser cannot tell a clockless window
+        // from one whose single bit is held for the next marker.
+        let mut run = Run::new();
+        let mut extra = 0;
+        let mut nibbles = heapless::Vec::<u8, 512>::new();
+        window(&[0xA5], &[0x3C], &mut nibbles);
+        window(&[0x42], &[0x24], &mut nibbles);
+        window(&[0x99], &[0x66], &mut nibbles);
+        run.push_events(
+            &[
+                (100, false, false),
+                (900, true, false),
+                (1_000, false, false),
+                (1_100, true, true),
+                (2_000, false, false),
+                (2_900, true, false),
+                (3_000, false, false),
+                (3_900, true, false),
+            ],
+            &mut extra,
+        );
+        run.drive(&words(&nibbles), 1_000_000).unwrap();
+        run.close();
+        // The first and last windows only: the empty-flagged window and
+        // the one after it are reported lost before either is emitted.
+        assert_eq!(run.txs.len(), 2);
+        assert_eq!(run.txs[0].1.as_slice(), &[0xA5]);
+        assert_eq!(run.txs[1].1.as_slice(), &[0x99]);
+        assert_eq!(run.overflows, 1);
+        assert_eq!(
+            &run.order[..4],
+            &[Kind::Edge, Kind::Tx, Kind::Edge, Kind::Overflow]
+        );
+        assert_eq!(run.edges.len(), 8);
     }
 
     #[test]
