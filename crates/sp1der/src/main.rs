@@ -29,7 +29,7 @@ enum Command {
     ///
     /// Output is bounded: at most --limit lines, then a footer giving the
     /// --offset to continue from. Runs of identical transactions collapse
-    /// into one "xN identical" line. Chip select edge records are hidden
+    /// into one "xN identical" line. Edge records (CS and INT) are hidden
     /// unless --edges is given; the footer counts the hidden ones.
     Decode(DecodeArgs),
 
@@ -97,8 +97,9 @@ struct DecodeArgs {
     bytes: usize,
 
     /// Also print edge records (chip select and INT edges), one line each.
-    /// They never break a run of identical transactions: the edges inside
-    /// a collapsed run are counted on its line.
+    /// CS edges never break a run of identical transactions: those inside
+    /// a collapsed run are counted on its line. An INT edge ends the run
+    /// and prints.
     #[arg(long)]
     edges: bool,
 }

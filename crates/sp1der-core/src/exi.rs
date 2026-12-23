@@ -130,7 +130,9 @@ pub const UNVERIFIED_SLOT_A_NOTE: &str =
 /// only for `--cs` filtering of edge records: an assert edge belongs to the
 /// transaction after it, a deassert edge to the one before it. If the fact
 /// is refuted, CS edges are attributed to the wrong neighbour under a chip
-/// select filter, and nothing else changes.
+/// select filter, and [`crate::synth::generate_with_edges`] (and so
+/// `fixtures/synthetic-edges.sp1cap`) writes its CS edges with the wrong
+/// polarity; nothing else changes.
 ///
 /// [exi-facts, "Bus"]: https://github.com/mwillfox/sp1der/blob/main/docs/exi-facts.md#bus
 pub const UNVERIFIED_CS_ASSERT_EDGE: Edge = Edge::Falling;

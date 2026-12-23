@@ -240,7 +240,7 @@ fn replay_keeps_edge_records_and_the_preview_hides_them() {
     assert!(preview[..10].iter().all(|l| l.starts_with('#')), "{text}");
     assert!(
         preview[10].starts_with("-- ")
-            && preview[10].ends_with(" edge records hidden; --edges shows them"),
+            && preview[10].ends_with(" edge records hidden; sp1der decode --edges shows them"),
         "{text}"
     );
     assert!(preview[11].starts_with("-- more: sp1der decode "), "{text}");
