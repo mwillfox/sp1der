@@ -7,11 +7,15 @@
 //! guess says so at the use site. When a fact is confirmed or refuted,
 //! update the constant, its name and the doc together.
 //!
-//! Nothing in the capture format or the generic decoder depends on these
-//! values: they are used for display hints, operator notes and by the
-//! synthetic capture generator.
+//! Nothing in the capture format depends on these values. They are used
+//! for display hints, operator notes and by the synthetic capture
+//! generator. The generic decoder uses one, [`UNVERIFIED_CS_ASSERT_EDGE`],
+//! only to tell which transaction a chip select edge record belongs to
+//! when filtering by chip select.
 //!
 //! [`docs/exi-facts.md`]: https://github.com/mwillfox/sp1der/blob/main/docs/exi-facts.md
+
+use sp1der_proto::Edge;
 
 /// Nominal EXI clock speeds that software can select, in hertz, in the
 /// order of their 3-bit `CLK` field values 0 to 5.
@@ -116,3 +120,19 @@ pub const BBA_ID: u32 = 0x0402_0200;
 /// [exi-facts, "Channels and visibility"]: https://github.com/mwillfox/sp1der/blob/main/docs/exi-facts.md#channels-and-visibility
 pub const UNVERIFIED_SLOT_A_NOTE: &str =
     "SP1der sees only EXI channel 0: a memory card adapter must be in slot A, not slot B.";
+
+/// The chip select edge that asserts CS, starting a transaction window.
+/// The other edge deasserts it.
+///
+/// Status: **secondary** ([exi-facts, "Bus"]: "Chip selects are active
+/// low"). The analyzer firmware makes the same assumption in
+/// `sp1der-capture`'s `exi::CS_ACTIVE_LOW`. [`crate::decode`] uses this
+/// only for `--cs` filtering of edge records: an assert edge belongs to the
+/// transaction after it, a deassert edge to the one before it. If the fact
+/// is refuted, CS edges are attributed to the wrong neighbour under a chip
+/// select filter, and [`crate::synth::generate_with_edges`] (and so
+/// `fixtures/synthetic-edges.sp1cap`) writes its CS edges with the wrong
+/// polarity; nothing else changes.
+///
+/// [exi-facts, "Bus"]: https://github.com/mwillfox/sp1der/blob/main/docs/exi-facts.md#bus
+pub const UNVERIFIED_CS_ASSERT_EDGE: Edge = Edge::Falling;

@@ -1,4 +1,4 @@
-# sp1cap 1.0  source=synthetic seed=1  fw=-  nominal=16.0MHz  start=2026-11-30T00:00:00Z  pins=CLK:2,DO:3,DI:4,CS:5,INT:6
+# sp1cap 1.1  source=synthetic seed=1  fw=-  nominal=16.0MHz  start=2026-11-30T00:00:00Z  pins=CLK:2,DO:3,DI:4,CS:5,INT:6
 #0000  +0ns  cs-  16.0MHz  out 10 24 b5 1d | in 88 8d 0a fb
 #0001  +12.484us  cs-  16.0MHz  out b6 32 71 01 | in 1e 6c 24 91
 #0002  +17.873us  cs-  16.0MHz  out 00 1d 5b bf | in f1 2d d6 00

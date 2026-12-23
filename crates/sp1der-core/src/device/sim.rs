@@ -324,7 +324,7 @@ impl Run {
                     self.lost_transactions += u64::from(o.lost);
                 }
             }
-            Record::Unknown { .. } => {}
+            Record::Edge(_) | Record::Unknown { .. } => {}
         }
         self.records_captured += 1;
         self.buffer.push_back(record);
@@ -351,6 +351,7 @@ impl Run {
         match &mut record {
             Record::Transaction(t) => t.timestamp_ns = ts,
             Record::Overflow(o) => o.timestamp_ns = ts,
+            Record::Edge(e) => e.timestamp_ns = ts,
             Record::Unknown { .. } => {}
         }
         if let Some(d) = self.dropping.as_mut() {

@@ -91,7 +91,7 @@ fn capture_sim_then_decode_end_to_end() {
     assert!(dec.status.success(), "{}", stderr(&dec));
     let text = stdout(&dec);
     let lines: Vec<&str> = text.lines().collect();
-    assert!(lines[0].starts_with("# sp1cap 1.0  source=sp1der-sim synthetic traffic seed=1"));
+    assert!(lines[0].starts_with("# sp1cap 1.1  source=sp1der-sim synthetic traffic seed=1"));
     assert_eq!(lines.len(), 51);
     assert!(lines[1].starts_with("#0000  +0ns  cs2  "));
 }
@@ -209,6 +209,41 @@ fn replay_is_faithful() {
         dec.lines().skip(1).collect::<Vec<_>>(),
         golden.lines().skip(1).collect::<Vec<_>>()
     );
+}
+
+#[test]
+fn replay_keeps_edge_records_and_the_preview_hides_them() {
+    let out = TempOut::new("replay-edges");
+    let src = fixture("synthetic-edges.sp1cap");
+    let run = capture(
+        &out,
+        &[
+            "--sim-replay",
+            src.to_str().unwrap(),
+            "--trigger",
+            "now",
+            "--preview",
+            "10",
+        ],
+    );
+    assert_eq!(run.status.code(), Some(5), "{}", stderr(&run));
+    let original = Capture::from_bytes(&std::fs::read(&src).unwrap()).unwrap();
+    assert_eq!(out.read().records, original.records);
+    // The preview shows transactions only, and says edges were hidden.
+    let text = stdout(&run);
+    let preview: Vec<&str> = text
+        .lines()
+        .skip_while(|l| !l.starts_with("preview "))
+        .skip(1)
+        .collect();
+    assert!(!text.contains(" edge CS "), "{text}");
+    assert!(preview[..10].iter().all(|l| l.starts_with('#')), "{text}");
+    assert!(
+        preview[10].starts_with("-- ")
+            && preview[10].ends_with(" edge records hidden; sp1der decode --edges shows them"),
+        "{text}"
+    );
+    assert!(preview[11].starts_with("-- more: sp1der decode "), "{text}");
 }
 
 #[test]

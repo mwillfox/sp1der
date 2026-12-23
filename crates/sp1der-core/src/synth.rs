@@ -16,11 +16,13 @@ use crate::exi::{
     UNVERIFIED_DMA_LENGTH_MULTIPLE_BYTES,
 };
 use crate::model::{
-    ChipSelect, OverflowRecord, PinAssignment, Record, Signal, Transaction, tx_flags,
+    ChipSelect, Edge, EdgeRecord, OverflowRecord, PinAssignment, Record, Signal, Transaction,
+    tx_flags,
 };
 use crate::sp1cap::{Capture, Header};
 
-/// Seed of the committed sample capture `fixtures/synthetic-basic.sp1cap`.
+/// Seed of the committed sample captures `fixtures/synthetic-basic.sp1cap`
+/// and `fixtures/synthetic-edges.sp1cap`.
 pub const FIXTURE_SEED: u64 = 1;
 
 /// Capture start time used by generated captures: 2026-11-30T00:00:00Z.
@@ -72,21 +74,27 @@ struct Builder {
 
 impl Builder {
     fn tx(&mut self, clock_hz: u32, cs: ChipSelect, flags: u8, out: Vec<u8>, inp: Vec<u8>) {
-        let bytes = out.len().max(inp.len()) as u64;
-        self.records.push(Record::Transaction(Transaction {
+        let t = Transaction {
             timestamp_ns: self.now_ns,
             clock_hz,
             cs,
             flags,
             out,
             inp,
-        }));
-        let duration_ns = if clock_hz == 0 {
-            bytes * 1_000
-        } else {
-            bytes * 8 * 1_000_000_000 / u64::from(clock_hz)
         };
-        self.now_ns += duration_ns + self.rng.range(2_000, 20_000);
+        self.now_ns += duration_ns(&t) + self.rng.range(2_000, 20_000);
+        self.records.push(Record::Transaction(t));
+    }
+}
+
+/// How long a synthetic transaction keeps the bus: 8 bit times per byte of
+/// the longer side, or 1 us per byte when the clock is unknown.
+fn duration_ns(t: &Transaction) -> u64 {
+    let bytes = t.out.len().max(t.inp.len()) as u64;
+    if t.clock_hz == 0 {
+        bytes * 1_000
+    } else {
+        bytes * 8 * 1_000_000_000 / u64::from(t.clock_hz)
     }
 }
 
@@ -176,6 +184,57 @@ pub fn generate(seed: u64) -> Capture {
         },
         records: b.records,
     }
+}
+
+/// Index, in [`generate`]'s records, of the transaction that
+/// [`generate_with_edges`] follows with an INT pulse.
+const INT_PULSE_AFTER: usize = 47;
+
+/// [`generate`]'s capture with the edge records the analyzer adds: a CS
+/// edge at the start and end of every transaction with a chip select
+/// (falling at its timestamp, rising when its last byte ends), as the
+/// firmware sends them. One INT pulse (falling, then rising 1 us later)
+/// follows one transaction. Transactions with no chip select get no
+/// edges. Edge polarity follows `crate::exi::UNVERIFIED_CS_ASSERT_EDGE`.
+pub fn generate_with_edges(seed: u64) -> Capture {
+    let mut cap = generate(seed);
+    let assert = crate::exi::UNVERIFIED_CS_ASSERT_EDGE;
+    let deassert = match assert {
+        Edge::Falling => Edge::Rising,
+        Edge::Rising => Edge::Falling,
+    };
+    let edge = |timestamp_ns, signal, edge| {
+        Record::Edge(EdgeRecord {
+            timestamp_ns,
+            signal,
+            edge,
+        })
+    };
+    let mut records = Vec::with_capacity(cap.records.len() * 3);
+    for (i, r) in cap.records.into_iter().enumerate() {
+        let Record::Transaction(t) = &r else {
+            records.push(r);
+            continue;
+        };
+        let end = t.timestamp_ns + duration_ns(t);
+        let framed = t.cs != ChipSelect::NONE;
+        if framed {
+            records.push(edge(t.timestamp_ns, Signal::CS, assert));
+        }
+        records.push(r);
+        if framed {
+            records.push(edge(end, Signal::CS, deassert));
+        }
+        if i == INT_PULSE_AFTER {
+            // Transactions are at least 2 us apart, so the pulse fits in
+            // the gap.
+            records.push(edge(end + 500, Signal::INT, Edge::Falling));
+            records.push(edge(end + 1_500, Signal::INT, Edge::Rising));
+        }
+    }
+    cap.records = records;
+    cap.header.source = Some(format!("synthetic seed={seed} with edges"));
+    cap
 }
 
 fn synth_pin_map() -> Vec<PinAssignment> {
@@ -292,28 +351,25 @@ impl Iterator for Traffic {
                 (out, self.rng.bytes(UNVERIFIED_DMA_LENGTH_MULTIPLE_BYTES))
             }
         };
-        let bytes = out.len().max(inp.len()) as u64;
         match previous {
             Some(i) => self.last[i] = (cs, out.clone(), inp.clone()),
             None => self.last.push((cs, out.clone(), inp.clone())),
         }
-        let record = Record::Transaction(Transaction {
+        let t = Transaction {
             timestamp_ns: self.now_ns,
             clock_hz: self.cfg.clock_hz,
             cs,
             flags: 0,
             out,
             inp,
-        });
-        let duration_ns = if self.cfg.clock_hz == 0 {
-            bytes * 1_000
-        } else {
-            bytes * 8 * 1_000_000_000 / u64::from(self.cfg.clock_hz)
         };
         let (lo, hi) = self.cfg.gap_ns;
         let gap = if hi > lo { self.rng.range(lo, hi) } else { lo };
-        self.now_ns = self.now_ns.saturating_add(duration_ns).saturating_add(gap);
-        Some(record)
+        self.now_ns = self
+            .now_ns
+            .saturating_add(duration_ns(&t))
+            .saturating_add(gap);
+        Some(Record::Transaction(t))
     }
 }
 
@@ -352,6 +408,43 @@ mod tests {
             generate(7).to_bytes().unwrap(),
             generate(8).to_bytes().unwrap()
         );
+    }
+
+    #[test]
+    fn edges_frame_every_chip_select_window() {
+        let plain = generate(FIXTURE_SEED).records;
+        let cap = generate_with_edges(FIXTURE_SEED);
+        let bytes = cap.to_bytes().unwrap();
+        assert_eq!(Capture::from_bytes(&bytes).unwrap().records, cap.records);
+        // Without its edges, it is the plain capture.
+        let stripped: Vec<Record> = cap
+            .records
+            .iter()
+            .filter(|r| !matches!(r, Record::Edge(_)))
+            .cloned()
+            .collect();
+        assert_eq!(stripped, plain);
+        let framed = plain
+            .iter()
+            .filter(|r| matches!(r, Record::Transaction(t) if t.cs != ChipSelect::NONE))
+            .count();
+        let edges: Vec<&EdgeRecord> = cap
+            .records
+            .iter()
+            .filter_map(|r| match r {
+                Record::Edge(e) => Some(e),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(edges.len(), 2 * framed + 2);
+        assert_eq!(edges.iter().filter(|e| e.signal == Signal::INT).count(), 2);
+        // Timestamps never go backwards.
+        let ts: Vec<u64> = cap
+            .records
+            .iter()
+            .filter_map(Record::timestamp_ns)
+            .collect();
+        assert!(ts.windows(2).all(|w| w[0] <= w[1]));
     }
 
     #[test]

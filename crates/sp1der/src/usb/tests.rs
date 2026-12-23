@@ -238,7 +238,14 @@ fn a_capture_round_trips() {
     );
     assert_eq!(p.transactions, 2);
     assert_eq!(records.len(), 3);
-    assert!(matches!(records[1], Record::Unknown { kind: 3, .. }));
+    assert_eq!(
+        records[1],
+        Record::Edge(proto::EdgeRecord {
+            timestamp_ns: 5,
+            signal: proto::Signal::CS,
+            edge: proto::Edge::Rising,
+        })
+    );
     assert!(p.triggered_after.unwrap() >= Duration::from_millis(1_500));
     let h = dev.capture_header().unwrap();
     assert!(h.start_time_unix_ns.is_some());

@@ -836,6 +836,14 @@ fn preview(out: &mut impl Write, path: &Path, limit: usize) -> io::Result<()> {
         Ok(s) => s,
         Err(DecodeFailure { error, .. }) => return Err(io::Error::other(error)),
     };
+    if summary.edges_hidden > 0 {
+        let n = summary.edges_hidden;
+        let what = if n == 1 { "record" } else { "records" };
+        writeln!(
+            out,
+            "-- {n} edge {what} hidden; sp1der decode --edges shows them"
+        )?;
+    }
     if let Some(next) = summary.next_offset {
         writeln!(
             out,

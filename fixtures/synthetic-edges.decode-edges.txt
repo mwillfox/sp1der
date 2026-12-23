@@ -1,0 +1,55 @@
+# sp1cap 1.1  source=synthetic seed=1 with edges  fw=-  nominal=16.0MHz  start=2026-11-30T00:00:00Z  pins=CLK:2,DO:3,DI:4,CS:5,INT:6
+#0000  +0ns  cs-  16.0MHz  out 10 24 b5 1d | in 88 8d 0a fb
+#0001  +12.484us  cs-  16.0MHz  out b6 32 71 01 | in 1e 6c 24 91
+#0002  +17.873us  cs-  16.0MHz  out 00 1d 5b bf | in f1 2d d6 00
+#0003  +26.704us  edge CS falling
+#0004  +26.704us  cs2  16.0MHz  out 00 00 00 00 | in 04 02 02 00
+#0005  +28.704us  edge CS rising
+#0006  +41.439us  edge CS falling
+#0007  +41.439us  cs2  16.0MHz  out 80 00 00 00 | in -- -- -- --
+#0008  +43.439us  edge CS rising
+#0009  +59.537us  edge CS falling
+#0010  +59.537us  cs2  x40 identical (78 edges), next at +591.836us
+#0128  +591.836us  edge CS rising
+#0129  +601.156us  edge CS falling
+#0130  +601.156us  cs2  16.0MHz  out 80 00 00 00 | in 00 00 00 01
+#0131  +603.156us  edge CS rising
+#0132  +608.062us  edge CS falling
+#0133  +608.062us  cs1  4.0MHz  out 20 00 | in -- --
+#0134  +612.062us  edge CS rising
+#0135  +618.178us  edge CS falling
+#0136  +618.178us  cs1  4.0MHz  out 20 00 | in -- --
+#0137  +622.178us  edge CS rising
+#0138  +622.678us  edge INT falling
+#0139  +623.678us  edge INT rising
+#0140  +640.446us  edge CS falling
+#0141  +640.446us  cs2  16.0MHz  out a0 00 01 00 -- -- -- -- -- -- -- -- -- -- -- -- | in 92 4e d3 3e 18 26 5f b4 ee 68 a8 01 db 27 27 e6 +16
+#0142  +656.446us  edge CS rising
+#0143  +659.565us  OVERFLOW  5 transactions lost
+#0144  +709.565us  edge CS falling
+#0145  +709.565us  cs2  16.0MHz  out a0 00 02 00 -- -- -- -- -- -- -- -- -- -- -- -- | in a0 00 9b 90 e4 b7 c1 ed e4 52 c1 56 b9 65 52 56 +496  [truncated]
+#0146  +965.565us  edge CS rising
+#0147  +976.082us  edge CS falling
+#0148  +976.082us  cs0  ?MHz  out 7f | in ff
+#0149  +977.082us  edge CS rising
+#0150  +979.588us  edge CS falling
+#0151  +979.588us  cs0  16.0MHz  out 77 a0 3a 0e | in fe 62 f1 78
+#0152  +981.588us  edge CS rising
+#0153  +985.916us  edge CS falling
+#0154  +985.916us  cs1  2.0MHz  out 91 f5 dd 1c | in e8 56 d6 b1
+#0155  +1.001ms  edge CS rising
+#0156  +1.010ms  edge CS falling
+#0157  +1.010ms  cs0  4.0MHz  out a1 65 35 fc | in f4 67 21 e2
+#0158  +1.018ms  edge CS rising
+#0159  +1.029ms  edge CS falling
+#0160  +1.029ms  cs1  2.0MHz  out 23 0d 5a fa | in 46 80 85 68
+#0161  +1.045ms  edge CS rising
+#0162  +1.064ms  edge CS falling
+#0163  +1.064ms  cs0  4.0MHz  out e2 | in f2
+#0164  +1.066ms  edge CS rising
+#0165  +1.080ms  edge CS falling
+#0166  +1.080ms  cs2  16.0MHz  out 80 00 00 00 | in -- -- -- --
+#0167  +1.082ms  edge CS rising
+#0168  +1.092ms  edge CS falling
+#0169  +1.092ms  cs2  x2 identical (2 edges), next at +1.105ms
+#0173  +1.105ms  edge CS rising
