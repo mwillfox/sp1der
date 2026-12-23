@@ -465,7 +465,7 @@ The device sends records with `send_record_frames`, which encodes each frame, pa
 
 ## Capture records
 
-The stream carries the `.sp1cap` record kinds. Kinds `0x01` and `0x02` are specified in [sp1cap-format.md](sp1cap-format.md#records). This protocol adds three more. `.sp1cap` 1.0 readers keep these as unknown records, so they round-trip through files unchanged.
+The stream carries the `.sp1cap` record kinds. Kinds `0x01` and `0x02` are specified in [sp1cap-format.md](sp1cap-format.md#records). This protocol adds three more. `.sp1cap` 1.1 also specifies kind `0x03` (edge). `.sp1cap` readers keep kinds they don't know (1.0 readers: `0x03` to `0x05`) as unknown records, so they round-trip through files unchanged.
 
 | Kind | Name | Body |
 | --- | --- | --- |
