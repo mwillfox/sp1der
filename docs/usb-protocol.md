@@ -3,6 +3,7 @@
 Version **1.0**. This is the protocol on SP1der's vendor-bulk capture interface: the commands the host sends the analyzer, and the replies and capture stream the analyzer sends back.
 
 - Implementation: `crates/sp1der-proto` (`no_std`, no allocation). Per [AGENTS.md](../AGENTS.md) hard rule 2, it is the only definition of these bytes. Firmware and host both use it.
+- Users: the firmware (`crates/sp1der-fw/src/usb.rs`) and the host's USB backend (`crates/sp1der/src/usb`), which follows the host rules below: the open sequence, broken-stream detection, and bounded waits.
 - Capture records are the same bytes as in [`.sp1cap` files](sp1cap-format.md#records), so a host can write received records straight into a file.
 - CMSIS-DAP and the CDC UART bridge are standard classes on other interfaces of the same USB device. This document covers only how the capture interface is told apart from them ([USB interfaces](#usb-interfaces)).
 

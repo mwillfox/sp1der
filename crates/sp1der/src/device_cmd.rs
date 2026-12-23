@@ -1,5 +1,6 @@
-//! `sp1der info` and `sp1der capture`: device selection and the capture
-//! flow (arm, operator action, bounded waits, write, summary).
+//! `sp1der info` and `sp1der capture`: device selection (the USB analyzer
+//! or a simulated device) and the capture flow (arm, operator action,
+//! bounded waits, write, summary).
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -18,6 +19,8 @@ use sp1der_core::model::{ChipSelect, Record};
 use sp1der_core::sp1cap::{CaptureReader, CaptureWriter, Header};
 use sp1der_core::synth::{FIXTURE_SEED, TrafficConfig};
 
+use crate::usb;
+
 /// Exit status when the trigger did not fire before `--timeout`.
 pub const EXIT_TRIGGER_TIMEOUT: u8 = 3;
 /// Exit status when the record stream broke off; the file holds what
@@ -27,10 +30,21 @@ pub const EXIT_TRUNCATED: u8 = 4;
 /// file holds every record received, including the overflow records.
 pub const EXIT_OVERFLOW: u8 = 5;
 
-/// Which device to use. Real USB devices are not supported yet.
+/// Which device to use: the USB analyzer (the default), or a simulated
+/// device.
 #[derive(clap::Args, Debug)]
 #[command(group(clap::ArgGroup::new("device").args(["sim", "sim_replay"]).multiple(false)))]
 pub struct DeviceArgs {
+    /// USB serial number of the analyzer to use. Needed only when more
+    /// than one is attached; with one attached it is found on its own.
+    #[arg(
+        long = "device",
+        value_name = "SERIAL",
+        conflicts_with = "device",
+        help_heading = "Device"
+    )]
+    usb_device: Option<String>,
+
     /// Use a simulated device playing synthetic EXI traffic.
     #[arg(long, help_heading = "Device")]
     sim: bool,
@@ -189,7 +203,7 @@ fn parse_gap(s: &str) -> Result<(Duration, Duration), String> {
     Ok((lo, hi))
 }
 
-fn parse_hz(s: &str) -> Result<u32, String> {
+pub(crate) fn parse_hz(s: &str) -> Result<u32, String> {
     let lower = s.trim().to_ascii_lowercase();
     let (num, mult) = if let Some(n) = lower.strip_suffix("ghz") {
         (n, 1_000_000_000.0)
@@ -281,7 +295,7 @@ pub struct InfoArgs {
     device: DeviceArgs,
 }
 
-fn open_device(args: &DeviceArgs) -> Result<SimDevice, String> {
+fn open_device(args: &DeviceArgs) -> Result<Box<dyn Device>, String> {
     let source = if let Some(path) = &args.sim_replay {
         load_replay(path)?
     } else if args.sim {
@@ -296,12 +310,9 @@ fn open_device(args: &DeviceArgs) -> Result<SimDevice, String> {
             ),
         })
     } else {
-        return Err(
-            "no device selected: USB devices are not supported yet; use --sim or --sim-replay FILE"
-                .into(),
-        );
+        return Ok(Box::new(usb::open(args.usb_device.as_deref())?));
     };
-    Ok(SimDevice::new(SimConfig {
+    Ok(Box::new(SimDevice::new(SimConfig {
         source,
         operator_delay: args.sim_delay,
         faults: SimFaults {
@@ -310,7 +321,7 @@ fn open_device(args: &DeviceArgs) -> Result<SimDevice, String> {
             overflow_lost: args.sim_overflow_lost,
             truncate_after: args.sim_truncate_at,
         },
-    }))
+    })))
 }
 
 /// Read a capture for replay. Records up to a read error are kept, and the
@@ -356,13 +367,17 @@ pub fn run_info(args: &InfoArgs) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn print_operator_action(out: &mut impl Write, a: &OperatorAction) -> io::Result<()> {
+pub(crate) fn print_operator_action(out: &mut impl Write, a: &OperatorAction) -> io::Result<()> {
     writeln!(
         out,
         "operator action: kind={} required={} deadline={}",
         a.kind.as_str(),
         if a.required { "yes" } else { "no" },
-        duration_text(a.deadline)
+        if a.deadline.is_zero() {
+            "none".into()
+        } else {
+            duration_text(a.deadline)
+        }
     )?;
     writeln!(out, "  {}", a.instruction)?;
     for n in &a.notes {
@@ -484,7 +499,7 @@ impl ProgressPrinter {
 
 /// Abort the device, retrying a bounded number of times. Succeeds only once
 /// the device reports the capture finished.
-fn abort_bounded(dev: &mut dyn Device) -> Result<Progress, String> {
+pub(crate) fn abort_bounded(dev: &mut dyn Device) -> Result<Progress, String> {
     let mut last = String::new();
     for _ in 0..ABORT_ATTEMPTS {
         match dev.abort(ABORT_TIMEOUT) {
@@ -591,11 +606,11 @@ pub fn run_capture(args: &CaptureArgs) -> ExitCode {
         done: false,
     };
     let mut stopped = false;
-    let result = capture(args, &mut dev, &mut file, &mut stopped);
+    let result = capture(args, dev.as_mut(), &mut file, &mut stopped);
     match result {
         Ok(code) => code,
         Err(e) => {
-            if !stopped && let Err(abort) = abort_bounded(&mut dev) {
+            if !stopped && let Err(abort) = abort_bounded(dev.as_mut()) {
                 eprintln!("error: {abort}");
             }
             file.discard();

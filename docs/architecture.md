@@ -49,7 +49,7 @@ Rust on embassy-rp, with PIO programs written using the `pio` crate. The wire fo
 
 A compile-only skeleton exists in `crates/sp1der-fw`: pin assignment, draft PIO programs (protocol capture and the self-test generator), the DMA ring buffer, the self-test safety checks, and the capture interface answering every command. Its hardware-independent half (PIO programs, parser, EXI assumptions, self-test traffic) is the `sp1der-capture` crate, unit-tested on the host. The firmware [README](../crates/sp1der-fw/README.md) describes the design, the pins, the known limits, and why the PIO programs are tested on hardware: no PIO simulator found supports the RP2350 features they use. M1 validates it.
 
-The core idea is **capturing in step with the EXI clock** instead of oversampling it. A PIO state machine waits for each active CLK edge and shifts in the data lines. The goal is bit-exact capture of 32 MHz traffic without a very high sample rate. Whether the RP2350 has enough timing margin at 32 MHz is an open question that M1 settles.
+The core idea is **capturing in step with the EXI clock** instead of oversampling it. A PIO state machine waits for each active CLK edge and shifts in the data lines. The goal is bit-exact capture at every nominal EXI speed without a very high sample rate. The fastest setting is named 32 MHz, but its real clock is about 27 MHz ([exi-facts.md](exi-facts.md#bus), `secondary`, measured in M4). At the stock 150 MHz system clock the sampler keeps up to about 30 MHz, so M1 targets the real maximum, not 32 MHz ([decision 21](decisions.md)). An optional overclock for a true 32 MHz clock is deferred ([#21](https://github.com/mwillfox/sp1der/issues/21)).
 
 | Mode | How it samples | For | Limits |
 | --- | --- | --- | --- |
@@ -58,7 +58,7 @@ The core idea is **capturing in step with the EXI clock** instead of oversamplin
 
 ### Design points
 
-- **Sampling edge.** Which clock edge to sample on, and whether input-synchronizer bypass or overclocking is needed at 32 MHz, gets settled by the self-test (M1).
+- **Sampling edge.** Which clock edge to sample on, and whether input-synchronizer bypass is needed at the real maximum of about 27 MHz, gets settled by the self-test (M1).
 - **Framing.**
   - Each window with SP1's CS low is one transaction.
   - Slot A and boot ROM traffic is expected to be visible on the shared lines, but their chip selects are expected not to reach SP1 (both `owner-research` in [exi-facts.md](exi-facts.md#channels-and-visibility), confirmed in M2). If so, that traffic is framed by gaps in the clock instead, and SP1's CS being high tells it apart.
@@ -89,11 +89,11 @@ The host and WASM crates share the root Cargo workspace. The firmware is a separ
 
 ### CLI
 
-`decode`, `info` and `capture` exist. USB devices don't yet: `info` and `capture` take `--sim` (synthetic traffic) or `--sim-replay FILE`. The other commands are planned.
+`decode`, `info`, `capture` and `selftest` exist. `info` and `capture` use the USB analyzer (found by its capture interface's class triple; `--device SERIAL` picks one when several are attached), or a simulated device with `--sim` (synthetic traffic) or `--sim-replay FILE`. The other commands are planned.
 
 ```
 sp1der info                                   # firmware, pin map, clock, buffer size
-sp1der selftest --speeds all                  # loopback test at each nominal EXI speed
+sp1der selftest --confirm-safe                # loopback test at each nominal EXI speed, up to about 27 MHz
 sp1der capture --trigger cs2 --timeout 30s --max-tx 500 -o boot.sp1cap
 sp1der decode boot.sp1cap --cs 2 --limit 50   # one line per transaction
 sp1der timing --trigger cs2 --ms 2            # raw mode: real clock, CS setup, INT latency
@@ -112,18 +112,21 @@ Example decoded output (an illustrative format, not real data):
 
 `sp1der capture` prints the operator action, progress lines, and a bounded summary with a 10-line decoded preview. Progress lines appear on each state change and at most 8 more per phase (waiting, capturing), so a run prints at most 19 whatever its duration. It exits with 0 when complete with no data lost, 3 on trigger timeout (no file written), 4 when the stream breaks off (the file keeps what arrived), and 5 when the capture completed but lost data to overflow (the file keeps everything received, including the overflow records). Overflow fails loudly so a lossy capture is never mistaken for a clean one; a stream that breaks off reports 4 even if it also overflowed. Any other failure, including stdout closing, exits with 1. A failure during the capture aborts the device and removes the unfinished file; if stdout closes during the summary, the finished file is kept. `-o` must not be a directory or the `--sim-replay` input (exit 2). An existing `-o` file is removed once the device is armed, so after a run the file exists only if that run wrote it.
 
+`sp1der selftest` runs the firmware's loopback generator at each clock in `--clock` (default 1, 2, 4, 8, 16, 25 and 27 MHz) and compares the capture bit for bit with the traffic the host regenerates from the seed (`sp1der_capture::pattern`). The generator drives the capture lines, so the command first prints an operator action (fit the self-test jumpers; the board must not be in a console, and no DUT may be fitted unless the analyzer holds it in reset) and does nothing more until it is run with `--confirm-safe` (exit 5 without it). It prints one PASS or FAIL line per clock, with at most `--mismatches` (default 5) of the first mismatched transactions. A firmware refusal (`ClockActivity`, `DutResetUnavailable`, ...) is printed verbatim and exits 4; any failed clock exits 3. At 27 MHz the generator's clock divider is fractional (150 / (2 x 27) = 2.78), so the PIO dithers and some CLK low phases last only 2 system clocks. A console's clock does not do that. Check a 27 MHz FAIL against that dither before treating it as a sampler limit; 25 MHz (divider 3) is the clean check near the top speed.
+
 `--max-duration` (default 60 s) bounds the capture after the trigger, so the whole run is bounded by `--timeout` plus `--max-duration`. The host enforces that on the wall clock too: if the device has not finished 10 s after that, the host aborts it (3 attempts, 5 s each) and reports a device that will not stop as an error.
 
 ### Device interface
 
 `sp1der_core::device` defines the host-side interface every capture backend implements ([decision 16](decisions.md)):
 
-- **`Device`**: `info`, `arm(CaptureRequest)`, `wait(timeout)` returning `Progress`, `take_records(max)`, `capture_header`, `abort(timeout)`. No call blocks past its timeout. `wait` is the only call that reads the transport, so stream errors surface there; `take_records` only drains what `wait` received. `info` cannot fail: a USB backend reads the device info once when it opens the device and caches it.
+- **`Device`**: `info`, `arm(CaptureRequest)`, `wait(timeout)` returning `Progress`, `take_records(max)`, `capture_header`, `abort(timeout)`. No call blocks past its timeout. `wait` is where capture data is read, so stream errors surface there. `arm` (and the USB backend's self-test start) first sends `GetStatus` to re-map the device clock, then reads only until its own reply arrives; without one it may send `GetStatus` again to learn whether the command arrived. `abort` reads until the device's `Finished`. Both are bounded, and keep anything else that arrives meanwhile for `wait` and `take_records`. `take_records` only drains what was received. `info` cannot fail: a USB backend reads the device info once when it opens the device and caches it.
 - **`CaptureRequest`**: mode, trigger (`now`, `cs`, `csN`, `pattern:HEX[@N]`, `int`), trigger timeout (required), limits (max transactions, max duration), and an optional operator prompt.
 - **`OperatorAction`**: returned by `arm`. Kind, whether a human is required, a one-sentence instruction, notes, and the deadline. The MCP `arm_capture` tool returns it verbatim as `operator_action`.
 - **Results**: records are the `.sp1cap` `Record`s (transactions and overflow records). A capture ends as complete (limit or end of data), trigger timeout, aborted, or truncated (stream broke off).
-- **Backends**: `device::sim::SimDevice` replays a capture or generates synthetic traffic on a virtual clock, with injectable faults. Each `wait` handles at most 65,536 records, so dense traffic can't make one call run long. The USB backend will translate the `sp1der-proto` protocol (issue #6) into the same types.
-- **Host-native only.** The trait is synchronous, so it fits the CLI and the MCP server (on a blocking thread) but cannot be implemented over WebUSB, where every transfer is a promise and the page must never block. The browser GUI will drive a sans-IO capture state machine instead: the page awaits WebUSB transfers and feeds the bytes in, and the same domain types come out. A USB backend for the CLI can then wrap that state machine around a blocking `nusb` transport. This split is planned, not built.
+- **Backends**: `device::sim::SimDevice` replays a capture or generates synthetic traffic on a virtual clock, with injectable faults. Each `wait` handles at most 65,536 records, so dense traffic can't make one call run long. The USB backend (`crates/sp1der/src/usb`, in the binary because it needs `nusb` and the system clock) translates the `sp1der-proto` protocol into the same types. Its protocol logic runs on a small `Transport` trait (two byte streams and a monotonic clock), so it is tested against a mock firmware on virtual time.
+- **Poll the USB backend continuously.** The firmware drops a frame the host doesn't take within 250 ms. The backend keeps 32 bulk IN transfers queued with the OS (32 frames), so short gaps between `wait` calls cost nothing, but a caller that pauses for longer than about 250 ms while the device streams loses data. The loss is reported as overflow, never silent. The CLI calls `wait` again as soon as it has written the records. The MCP server (M5) is planned to run a background reader thread, so an agent's pauses between tool calls lose nothing.
+- **Host-native only.** The trait is synchronous, so it fits the CLI and the MCP server (on a blocking thread) but cannot be implemented over WebUSB, where every transfer is a promise and the page must never block. The browser GUI will drive a sans-IO capture state machine instead: the page awaits WebUSB transfers and feeds the bytes in, and the same domain types come out. The CLI's USB backend could then wrap that state machine around its blocking `nusb` transport. This split is planned, not built.
 
 ### Other host pieces
 
@@ -164,7 +167,7 @@ M0 and M1 need no console. M2 can run alongside them.
 | # | Milestone | Passes when |
 | --- | --- | --- |
 | M0 | Tooling skeleton: Cargo workspace, capture format, generic EXI decoder, CLI, CI (native and WASM) | `sp1der decode` on a committed sample prints the expected lines |
-| M1 | Rust firmware (`sp1der-fw`) on a bare Pico 2: protocol capture plus self-test generator, looped back with jumpers | Bit-exact captures at every nominal speed from 1 to 32 MHz, repeated runs, zero unreported loss |
+| M1 | Rust firmware (`sp1der-fw`) on a bare Pico 2: protocol capture plus self-test generator, looped back with jumpers | Bit-exact captures at every nominal speed up to the real maximum (about 27 MHz), checked with `sp1der selftest` (25 MHz is the clean check; a 27 MHz FAIL is checked against generator dither first); repeated runs; zero unreported loss ([decision 21](decisions.md)) |
 | M2 | Console prep: confirm the model; get Swiss booting with the SD Gecko in slot A; check continuity between SP1 and slot A's CLK, DO and DI | Shared channel 0 lines confirmed |
 | M3 | SP1der board v1: design, order, assemble | Self-test passes on the board. The analyzer flashes a DUT and reads its logs over one cable. The current monitor reads a known resistor load to within a few percent. A Pico wired through the generic DUT port also flashes and runs. |
 | M4 | First real captures, with no DUT fitted | A device-ID probe of SP1 is captured from Swiss at startup (the PAL 1.0 IPL's startup code doesn't probe SP1; Swiss, built on libogc2, sends 2 to 4 probes; see [exi-facts.md](exi-facts.md#device-id-probe-and-bba-detection)), and the real EXI clock is measured. Boot ROM and SD Gecko (slot A) reads are captured, and the SD reads match a known file. |
@@ -174,7 +177,7 @@ M0 and M1 need no console. M2 can run alongside them.
 
 ## Risks and open questions
 
-- **Sampling at 32 MHz.** PIO input latency may leave too little margin. Fallbacks: input-synchronizer bypass, overclocking, or splitting DO and DI across state machines. M1 answers this.
+- **Sampling at the top speed.** PIO input latency may leave too little margin at the real maximum of about 27 MHz. Fallbacks: input-synchronizer bypass, or splitting DO and DI across state machines. M1 answers this. Overclocking, for a true 32 MHz clock, is a later optional setting ([decision 21](decisions.md), [#21](https://github.com/mwillfox/sp1der/issues/21)).
 - **Rust firmware maturity.**
   - **Executor stall:** [embassy#6015](https://github.com/embassy-rs/embassy/issues/6015) (several `Pio` instances combined with `main` returning) reproduces on the embassy-rp 0.10 release and is reported fixed on git main. No release has the fix yet, so the firmware pins embassy-rp 0.10.0 and keeps `main` alive. Move to a release with the fix when one comes out.
   - **Debug probe:** there's no drop-in Rust debugprobe firmware. Build CMSIS-DAP and SWD on [probe-rs/dap-rs](https://github.com/probe-rs/dap-rs) together with embassy-usb's CMSIS-DAP v2 class.

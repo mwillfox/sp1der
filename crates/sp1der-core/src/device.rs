@@ -1,10 +1,10 @@
 //! The host-side device interface: what a capture backend can do.
 //!
-//! [`Device`] is implemented by the simulator ([`sim::SimDevice`]) today and
-//! by the USB backend later. Everything here is a host-side domain type, not
-//! a wire format: the USB backend translates the `sp1der-proto` protocol to
-//! and from these types (AGENTS.md, hard rule 2), so the CLI, the MCP server
-//! and the browser GUI work with any backend.
+//! [`Device`] is implemented by the simulator ([`sim::SimDevice`]) and by
+//! the USB backend in the `sp1der` binary. Everything here is a host-side
+//! domain type, not a wire format: the USB backend translates the
+//! `sp1der-proto` protocol to and from these types (AGENTS.md, hard rule 2),
+//! so the CLI, the MCP server and the browser GUI work with any backend.
 //!
 //! # Capture flow
 //!
@@ -438,6 +438,10 @@ pub enum OperatorActionKind {
     /// Make the console produce the traffic the trigger waits for (power
     /// it on, start the software under test, ...).
     ProduceTraffic,
+    /// Set up the bench for the loopback self-test and confirm it is safe:
+    /// the self-test jumpers fitted, the board out of any console, and no
+    /// DUT fitted (or the DUT held in reset). See [`self_test_action`].
+    ConfirmBenchSetup,
     /// Nothing to do: the capture starts on its own (immediate trigger, or
     /// a simulated device).
     None,
@@ -448,6 +452,7 @@ impl OperatorActionKind {
     pub fn as_str(self) -> &'static str {
         match self {
             OperatorActionKind::ProduceTraffic => "produce_traffic",
+            OperatorActionKind::ConfirmBenchSetup => "confirm_bench_setup",
             OperatorActionKind::None => "none",
         }
     }
@@ -511,6 +516,45 @@ impl OperatorAction {
         }
     }
 }
+
+/// The operator action before a loopback self-test (AGENTS.md, hard rules 1
+/// and 6).
+///
+/// The self-test generator drives the same lines a console or a DUT
+/// drives. The firmware refuses to start when it sees EXI clock activity,
+/// but a console that is on and idle shows no clock, and a bare Pico 2
+/// cannot sense SP1's supply or a DUT's. So a human confirms the setup
+/// before every run.
+///
+/// `hold_dut_in_reset` says whether the analyzer will hold a fitted DUT in
+/// reset. `confirmed` says whether the operator has already confirmed; the
+/// action is then still shown, but no longer required. The deadline is
+/// zero: nothing waits for the step, the self-test simply does not start
+/// until it is confirmed.
+pub fn self_test_action(hold_dut_in_reset: bool, confirmed: bool) -> OperatorAction {
+    let dut = if hold_dut_in_reset {
+        "any fitted DUT is one the analyzer can hold in reset"
+    } else {
+        "no DUT is fitted"
+    };
+    OperatorAction {
+        kind: OperatorActionKind::ConfirmBenchSetup,
+        required: !confirmed,
+        instruction: format!(
+            "Confirm the board is not in a console and {dut}, then fit the self-test jumpers."
+        ),
+        notes: vec![
+            SELF_TEST_NEVER_NOTE.into(),
+            "Jumper wiring: crates/sp1der-fw/README.md, \"Pins\" (bench loopback).".into(),
+        ],
+        deadline: Duration::ZERO,
+    }
+}
+
+/// The safety note every self-test operator action carries.
+pub const SELF_TEST_NEVER_NOTE: &str = "Never run the self-test with the board in a console \
+     (on or off), and never with a DUT fitted unless the analyzer holds it in reset: the \
+     generator drives the same lines.";
 
 /// The result of arming.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -678,6 +722,9 @@ pub enum DeviceError {
     Disconnected(String),
     /// The device did not confirm the call within its timeout.
     Timeout(String),
+    /// The device refused the command, for example an argument it does not
+    /// accept. The text says why.
+    Rejected(String),
 }
 
 impl fmt::Display for DeviceError {
@@ -689,13 +736,14 @@ impl fmt::Display for DeviceError {
             DeviceError::NotArmed => f.write_str("no capture is armed"),
             DeviceError::Disconnected(s) => write!(f, "device disconnected: {s}"),
             DeviceError::Timeout(s) => write!(f, "timed out: {s}"),
+            DeviceError::Rejected(s) => write!(f, "device rejected the command: {s}"),
         }
     }
 }
 
 impl std::error::Error for DeviceError {}
 
-/// A capture backend: the simulator now, the USB board later.
+/// A capture backend: the simulator, or the USB board.
 ///
 /// Calls never block past their timeout; calls without one
 /// ([`Device::info`], [`Device::take_records`], [`Device::capture_header`])
@@ -731,9 +779,10 @@ pub trait Device {
     /// Take up to `max` captured records, oldest first. Records are kept
     /// until taken, also after the capture finishes.
     ///
-    /// This only drains records that [`Device::wait`] already received; it
-    /// never reads the transport, so it cannot fail or block. Call `wait`
-    /// to receive more and to learn about stream errors.
+    /// This only drains records already received: by [`Device::wait`], or
+    /// by [`Device::arm`] and [`Device::abort`] while they wait for their
+    /// replies. It never reads the transport, so it cannot fail or block.
+    /// Call `wait` to receive more and to learn about stream errors.
     fn take_records(&mut self, max: usize) -> Vec<Record>;
 
     /// The header for the capture file, once the capture has triggered.
@@ -848,6 +897,20 @@ mod tests {
         req.operator_prompt = Some("x".repeat(1_000));
         let a = OperatorAction::for_request(&req, false);
         assert!(a.instruction.chars().count() < OPERATOR_PROMPT_MAX_CHARS + 20);
+    }
+
+    #[test]
+    fn self_test_action_says_never_in_a_console() {
+        let a = self_test_action(false, false);
+        assert_eq!(a.kind, OperatorActionKind::ConfirmBenchSetup);
+        assert_eq!(a.kind.as_str(), "confirm_bench_setup");
+        assert!(a.required);
+        assert!(a.instruction.contains("not in a console"));
+        assert!(a.instruction.contains("no DUT is fitted"));
+        assert!(a.notes.iter().any(|n| n == SELF_TEST_NEVER_NOTE));
+        let a = self_test_action(true, true);
+        assert!(!a.required);
+        assert!(a.instruction.contains("hold in reset"));
     }
 
     #[test]

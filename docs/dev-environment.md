@@ -9,8 +9,8 @@ Commands and versions here are a starting point. If something has changed upstre
 | Raspberry Pi Pico 2 (RP2350), e.g. Pico 2 H | Bench analyzer for M1 firmware |
 | Raspberry Pi Pico (RP2040) running [debugprobe](https://github.com/raspberrypi/debugprobe), or the official Raspberry Pi Debug Probe | SWD flashing and debugging of the bench board |
 | Breadboard, jumper wires | Wiring |
-| 330 Ω resistors | Self-test loopback. Put one in series in each generator-to-capture jumper, so a firmware mistake that sets both pins as outputs can't damage them. |
-| 47 Ω and 100 Ω resistors | Series-resistor experiments matching the board's tap (33 to 100 Ω) |
+| 100 Ω resistors | Self-test loopback. Put one in series in each generator-to-capture jumper, so a firmware mistake that sets both pins as outputs can't damage them: 100 Ω keeps a fault current at about 16 mA or less. Don't go much higher: with about 10 pF on the input, 330 Ω gives a 10 to 90 % rise of about 7 ns, against a half period of 18.5 ns at 27 MHz. |
+| 47 Ω resistors | Series-resistor experiments matching the board's tap (33 to 100 Ω), with the 100 Ω ones above |
 | Micro-USB data cables | One per board |
 | Multimeter | M2 continuity check between SP1 and slot A |
 
@@ -59,6 +59,14 @@ A Pico enumerates as a different USB device in BOOTSEL mode (`2e8a:000f` on an R
 - bind again while the board is in BOOTSEL, or
 - add an auto-bind policy for the BOOTSEL ID: `usbipd policy add --effect Allow --operation AutoBind --hardware-id 2e8a:000f`.
 
+The analyzer running SP1der firmware is a third USB device ID, `1209:0001` (`VENDOR_ID` and `PRODUCT_ID` in `sp1der_proto::usb`). That is a provisional [pid.codes](https://pid.codes) test ID for development; it will change to an allocated product ID before boards are distributed, and this page with it. Bind it once while the firmware runs, or add an auto-bind policy so it is shared again after every reflash or reset:
+
+```powershell
+usbipd bind --hardware-id 1209:0001
+# or, to cover every re-enumeration:
+usbipd policy add --effect Allow --operation AutoBind --hardware-id 1209:0001
+```
+
 This setup hasn't been verified end to end yet. Update this section with what actually works.
 
 **Each session** (a normal Windows terminal; leave it running):
@@ -87,7 +95,22 @@ KERNEL=="ttyACM*", ATTRS{idVendor}=="2e8a", MODE="0666"
 sudo udevadm control --reload && sudo udevadm trigger
 ```
 
-`MODE="0666"` is deliberately permissive for a single-user dev VM. If SP1der gets its own USB vendor and product ID, add it here.
+`sp1der` talks to the analyzer through usbfs (`/dev/bus/usb/...`, via `nusb`), so it also needs a rule for the analyzer's ID. Add it to the same file:
+
+```
+SUBSYSTEM=="usb", ATTRS{idVendor}=="1209", ATTRS{idProduct}=="0001", MODE="0666"
+```
+
+`MODE="0666"` is deliberately permissive for a single-user dev VM. When the analyzer gets its allocated product ID, replace `0001` here and in the usbipd commands above.
+
+Check the analyzer is visible:
+
+```sh
+lsusb -d 1209:0001     # the analyzer, while its firmware runs
+sp1der info            # opens it and prints what the firmware reports
+```
+
+`sp1der` finds the analyzer by its capture interface (class `FF`/`53`/`01`), not by the ID, so the rule above only grants access. If `sp1der info` reports no analyzer, check in this order: the board is attached to WSL (`usbipd list` on Windows shows it as `Attached`), `lsusb` lists it, and the udev rule applied (unplug and replug after `udevadm trigger`). With several analyzers attached, pick one with `--device SERIAL`; the error lists the serial numbers it found.
 
 **Other WSL2 notes:**
 
