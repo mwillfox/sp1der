@@ -1,8 +1,8 @@
 //! Integration tests for `sp1der decode`, run against the committed sample
 //! captures in `fixtures/`.
 //!
-//! The golden output `fixtures/synthetic-basic.decode.txt` is regenerated
-//! after an intentional output change with:
+//! The golden outputs `fixtures/*.decode*.txt` are regenerated after an
+//! intentional output change with:
 //!
 //! ```sh
 //! SP1DER_BLESS=1 cargo test -p sp1der --test decode_cli
@@ -39,12 +39,12 @@ fn stderr(o: &Output) -> String {
     String::from_utf8(o.stderr.clone()).unwrap()
 }
 
-#[test]
-fn golden_output_for_synthetic_basic() {
-    let out = decode("synthetic-basic.sp1cap", &[]);
+/// Check `sp1der decode FILE ARGS` against a golden output file.
+fn check_golden(file: &str, args: &[&str], golden: &str) {
+    let out = decode(file, args);
     assert!(out.status.success(), "stderr: {}", stderr(&out));
     assert!(stderr(&out).is_empty());
-    let golden = fixture("synthetic-basic.decode.txt");
+    let golden = fixture(golden);
     if std::env::var_os("SP1DER_BLESS").is_some_and(|v| v == "1") {
         std::fs::write(&golden, &out.stdout).unwrap();
         return;
@@ -55,6 +55,169 @@ fn golden_output_for_synthetic_basic() {
         expected,
         "decode output changed; run with SP1DER_BLESS=1 if intended"
     );
+}
+
+#[test]
+fn golden_output_for_synthetic_basic() {
+    check_golden("synthetic-basic.sp1cap", &[], "synthetic-basic.decode.txt");
+}
+
+#[test]
+fn golden_output_for_synthetic_edges() {
+    check_golden("synthetic-edges.sp1cap", &[], "synthetic-edges.decode.txt");
+    check_golden(
+        "synthetic-edges.sp1cap",
+        &["--edges"],
+        "synthetic-edges.decode-edges.txt",
+    );
+}
+
+/// Decoded lines without the header line, the `#NNNN` record index and any
+/// footer line, for comparing captures whose record indexes differ.
+fn body_without_index(text: &str) -> Vec<String> {
+    text.lines()
+        .skip(1)
+        .filter(|l| !l.starts_with("-- "))
+        .map(|l| {
+            let (index, rest) = l.split_once("  ").unwrap();
+            assert!(index.starts_with('#'), "{l}");
+            rest.to_string()
+        })
+        .collect()
+}
+
+#[test]
+fn edge_records_do_not_change_transaction_lines() {
+    // Hidden edges leave the same transactions, collapsed the same way.
+    for args in [&[][..], &["--cs", "2"], &["--cs", "1"], &["--no-collapse"]] {
+        let mut args = args.to_vec();
+        args.extend_from_slice(&["--limit", "1000"]);
+        let plain = stdout(&decode("synthetic-basic.sp1cap", &args));
+        let edges = stdout(&decode("synthetic-edges.sp1cap", &args));
+        assert_eq!(
+            body_without_index(&edges),
+            body_without_index(&plain),
+            "{args:?}"
+        );
+        assert!(!edges.contains("  edge "), "{args:?}");
+    }
+}
+
+#[test]
+fn hidden_edges_are_counted_in_the_footer() {
+    let text = stdout(&decode("synthetic-edges.sp1cap", &[]));
+    // 56 transactions with a chip select, two CS edges each, and one INT
+    // pulse.
+    assert_eq!(
+        text.lines().last(),
+        Some("-- 114 edge records hidden; --edges shows them")
+    );
+    // Only edges up to where the limit stopped output are counted, before
+    // the continuation line.
+    let text = stdout(&decode("synthetic-edges.sp1cap", &["--limit", "5"]));
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(
+        lines[6..],
+        [
+            "-- 5 edge records hidden; --edges shows them",
+            "-- limit of 5 lines reached; continue with --offset 10",
+        ]
+    );
+    // The filter decides first: edges of other devices are not counted.
+    let text = stdout(&decode("synthetic-edges.sp1cap", &["--cs", "1"]));
+    assert_eq!(
+        text.lines().last(),
+        Some("-- 10 edge records hidden; --edges shows them")
+    );
+    // Nothing hidden, no footer.
+    let text = stdout(&decode("synthetic-edges.sp1cap", &["--edges"]));
+    assert!(!text.contains("hidden"));
+}
+
+#[test]
+fn edges_follow_the_cs_filter() {
+    let text = stdout(&decode("synthetic-edges.sp1cap", &["--edges", "--cs", "1"]));
+    let body: Vec<&str> = text.lines().skip(1).collect();
+    assert_eq!(
+        body[..8],
+        [
+            "#0132  +608.062us  edge CS falling",
+            "#0133  +608.062us  cs1  4.0MHz  out 20 00 | in -- --",
+            "#0134  +612.062us  edge CS rising",
+            "#0135  +618.178us  edge CS falling",
+            "#0136  +618.178us  cs1  4.0MHz  out 20 00 | in -- --",
+            "#0137  +622.178us  edge CS rising",
+            // INT edges belong to no chip select, so the filter keeps them.
+            "#0138  +622.678us  edge INT falling",
+            "#0139  +623.678us  edge INT rising",
+        ]
+    );
+    // Every CS edge shown is next to a cs1 transaction.
+    for (i, l) in body.iter().enumerate() {
+        if l.contains("edge CS falling") {
+            assert!(body[i + 1].contains("  cs1  "), "{l}");
+        } else if l.contains("edge CS rising") {
+            assert!(body[i - 1].contains("  cs1  "), "{l}");
+        }
+    }
+    let text = stdout(&decode(
+        "synthetic-edges.sp1cap",
+        &["--edges", "--cs", "none"],
+    ));
+    assert!(!text.contains("edge CS"), "{text}");
+}
+
+#[test]
+fn edges_with_no_collapse_print_in_file_order() {
+    let text = stdout(&decode(
+        "synthetic-edges.sp1cap",
+        &["--edges", "--no-collapse", "--limit", "1000"],
+    ));
+    let indexes: Vec<u64> = text
+        .lines()
+        .skip(1)
+        .map(|l| l[1..5].parse().unwrap())
+        .collect();
+    assert_eq!(indexes, (0..174).collect::<Vec<_>>());
+}
+
+#[test]
+fn edges_page_like_other_records() {
+    let full = stdout(&decode(
+        "synthetic-edges.sp1cap",
+        &["--edges", "--limit", "1000"],
+    ));
+    let full: Vec<&str> = full.lines().skip(1).collect();
+    // Page through 7 lines at a time and join the pages back up.
+    let mut paged = Vec::new();
+    let mut offset = 0u64;
+    loop {
+        let off = offset.to_string();
+        let text = stdout(&decode(
+            "synthetic-edges.sp1cap",
+            &["--edges", "--limit", "7", "--offset", &off],
+        ));
+        let mut next = None;
+        for l in text.lines().skip(1) {
+            if let Some(n) = l.strip_prefix("-- limit of 7 lines reached; continue with --offset ")
+            {
+                next = Some(n.parse().unwrap());
+            } else {
+                paged.push(l.to_string());
+            }
+        }
+        match next {
+            Some(n) => offset = n,
+            None => break,
+        }
+    }
+    // Resuming inside a run prints its first record in full, so compare
+    // only record indexes: every line of the full output is on some page.
+    let index = |l: &str| l[1..5].to_string();
+    let paged: std::collections::BTreeSet<String> = paged.iter().map(|l| index(l)).collect();
+    for l in &full {
+        assert!(paged.contains(&index(l)), "{l} missing from the pages");
+    }
 }
 
 #[test]
@@ -230,6 +393,7 @@ fn bad_inputs_fail_cleanly() {
     for bad in [
         &["--cs", "255"][..],
         &["--cs", "x"],
+        &["--edges", "yes"],
         &["--limit", "0"],
         &["--bytes", "0"],
     ] {

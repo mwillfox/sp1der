@@ -402,6 +402,7 @@ impl Run {
                 }
                 self.last_ts = self.last_ts.max(o.timestamp_ns);
             }
+            Record::Edge(e) => self.last_ts = self.last_ts.max(e.timestamp_ns),
             Record::Unknown { .. } => {}
         }
         self.damage_reported = false;
@@ -646,6 +647,7 @@ impl State {
                 inp: inp.to_vec(),
             }),
             RecordRef::Overflow(o) => Record::Overflow(*o),
+            RecordRef::Edge(e) => Record::Edge(*e),
             other => {
                 let mut body = vec![0u8; other.body_len()];
                 let n = other.copy_body(0, &mut body);

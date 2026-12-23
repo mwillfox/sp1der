@@ -227,7 +227,7 @@ impl Comparator {
                 self.c.overflows += 1;
                 self.aligned = false;
             }
-            Record::Unknown { .. } => {}
+            Record::Edge(_) | Record::Unknown { .. } => {}
             Record::Transaction(t) => {
                 self.c.received += 1;
                 if !self.aligned {

@@ -1,4 +1,4 @@
-//! The `.sp1cap` capture file format, version 1.0.
+//! The `.sp1cap` capture file format, version 1.1.
 //!
 //! The format is specified in `docs/sp1cap-format.md`. In short, all
 //! integers little-endian:
@@ -6,7 +6,7 @@
 //! ```text
 //! magic        8 bytes   89 53 50 31 43 41 50 0a  ("\x89SP1CAP\n")
 //! major        u16       1
-//! minor        u16       0
+//! minor        u16       1
 //! header_len   u32       length of the header fields that follow
 //! header       fields:   tag u16, len u16, value[len]
 //! records      until end of file: sp1der-proto record prefix + body
@@ -21,7 +21,7 @@ use std::fmt;
 use std::io::{self, Read, Write};
 
 use sp1der_proto::{
-    self as proto, FirmwareVersion, OverflowRecord, PinAssignment, PinMap, RecordKind,
+    self as proto, EdgeRecord, FirmwareVersion, OverflowRecord, PinAssignment, PinMap, RecordKind,
     RecordPrefix, TransactionHeader,
 };
 
@@ -37,7 +37,9 @@ pub const FORMAT_MAJOR: u16 = 1;
 /// Minor format version written by this crate. Readers accept any minor of
 /// a known major: minor versions only add header fields or record kinds,
 /// which older readers skip.
-pub const FORMAT_MINOR: u16 = 0;
+///
+/// 1.1 added the edge record kind (`0x03`).
+pub const FORMAT_MINOR: u16 = 1;
 
 /// Largest header block accepted, in bytes.
 pub const MAX_HEADER_LEN: u32 = 64 * 1024;
@@ -466,6 +468,9 @@ impl<R: Read> CaptureReader<R> {
                 OverflowRecord::decode(&body)
                     .map_err(|e| corrupt(start, format!("overflow: {e}")))?,
             ),
+            RecordKind::EDGE => Record::Edge(
+                EdgeRecord::decode(&body).map_err(|e| corrupt(start, format!("edge: {e}")))?,
+            ),
             RecordKind(kind) => Record::Unknown { kind, body },
         };
         Ok(Some(rec))
@@ -508,9 +513,6 @@ impl<W: Write> CaptureWriter<W> {
         let hbytes = encode_header(header)?;
         inner.write_all(&MAGIC)?;
         inner.write_all(&FORMAT_MAJOR.to_le_bytes())?;
-        // FORMAT_MINOR is 0 today, so clippy sees a no-op; it won't be once
-        // the format gains a minor version.
-        #[allow(clippy::unnecessary_min_or_max)]
         let minor = header.format_minor.max(FORMAT_MINOR);
         inner.write_all(&minor.to_le_bytes())?;
         inner.write_all(&(hbytes.len() as u32).to_le_bytes())?;
@@ -545,9 +547,16 @@ impl<W: Write> CaptureWriter<W> {
                 self.prefix(RecordKind::OVERFLOW, OverflowRecord::LEN as u32)?;
                 self.inner.write_all(&o.encode())?;
             }
+            Record::Edge(e) => {
+                self.prefix(RecordKind::EDGE, EdgeRecord::LEN as u32)?;
+                self.inner.write_all(&e.encode())?;
+            }
             Record::Unknown { kind, body } => {
                 let k = RecordKind(*kind);
-                if k == RecordKind::TRANSACTION || k == RecordKind::OVERFLOW {
+                if k == RecordKind::TRANSACTION
+                    || k == RecordKind::OVERFLOW
+                    || k == RecordKind::EDGE
+                {
                     return Err(CaptureError::InvalidInput(format!(
                         "unknown record uses known kind {kind:#04x}"
                     )));
@@ -623,7 +632,7 @@ impl Capture {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{ChipSelect, Signal, tx_flags};
+    use crate::model::{ChipSelect, Edge, Signal, tx_flags};
 
     fn sample() -> Capture {
         Capture {
@@ -646,7 +655,7 @@ mod tests {
                 // The order the writer uses for a new header, so the value
                 // read back compares equal.
                 field_order: vec![1, 2, 3, 4, 5, 0x7001],
-                format_minor: 0,
+                format_minor: FORMAT_MINOR,
             },
             records: vec![
                 Record::tx(100, 27_000_000, ChipSelect(2), &[0, 0], &[0x04, 0x02]),
@@ -661,6 +670,11 @@ mod tests {
                 Record::Overflow(OverflowRecord {
                     timestamp_ns: 300,
                     lost: 7,
+                }),
+                Record::Edge(EdgeRecord {
+                    timestamp_ns: 350,
+                    signal: Signal::CS,
+                    edge: Edge::Rising,
                 }),
                 Record::Unknown {
                     kind: 0x99,
@@ -759,7 +773,8 @@ mod tests {
 
     #[test]
     fn empty_capture_round_trip() {
-        let cap = Capture::default();
+        let mut cap = Capture::default();
+        cap.header.format_minor = FORMAT_MINOR;
         let bytes = cap.to_bytes().unwrap();
         assert_eq!(bytes.len(), 16);
         assert_eq!(Capture::from_bytes(&bytes).unwrap(), cap);
@@ -809,10 +824,10 @@ mod tests {
         let bytes = sample().to_bytes().unwrap();
         let r = CaptureReader::new(&bytes[..bytes.len() - 3]).unwrap();
         let items: Vec<_> = r.collect();
-        assert_eq!(items.len(), 5);
-        assert!(items[..4].iter().all(Result::is_ok));
+        assert_eq!(items.len(), 6);
+        assert!(items[..5].iter().all(Result::is_ok));
         assert!(matches!(
-            items[4],
+            items[5],
             Err(CaptureError::Truncated {
                 what: "record body",
                 ..
@@ -834,7 +849,10 @@ mod tests {
         bytes[8] = 2;
         assert!(matches!(
             Capture::from_bytes(&bytes),
-            Err(CaptureError::UnsupportedVersion { major: 2, minor: 0 })
+            Err(CaptureError::UnsupportedVersion {
+                major: 2,
+                minor: FORMAT_MINOR
+            })
         ));
         // A newer minor version is accepted.
         let mut bytes = sample().to_bytes().unwrap();
@@ -902,6 +920,44 @@ mod tests {
         bytes.extend_from_slice(&h.encode());
         assert!(matches!(
             Capture::from_bytes(&bytes),
+            Err(CaptureError::Corrupt { offset: 16, .. })
+        ));
+    }
+
+    #[test]
+    fn corrupt_edge_records() {
+        let edge = |body: &[u8]| {
+            let mut bytes = Capture::default().to_bytes().unwrap();
+            bytes.extend_from_slice(
+                &RecordPrefix {
+                    kind: RecordKind::EDGE,
+                    body_len: body.len() as u32,
+                }
+                .encode(),
+            );
+            bytes.extend_from_slice(body);
+            Capture::from_bytes(&bytes)
+        };
+        let good = EdgeRecord {
+            timestamp_ns: 9,
+            signal: Signal::INT,
+            edge: Edge::Falling,
+        }
+        .encode();
+        assert_eq!(
+            edge(&good).unwrap().records,
+            vec![Record::Edge(EdgeRecord::decode(&good).unwrap())]
+        );
+        // Wrong length.
+        assert!(matches!(
+            edge(&good[..9]),
+            Err(CaptureError::Corrupt { offset: 16, .. })
+        ));
+        // An edge direction outside the closed set.
+        let mut bad = good;
+        bad[9] = 2;
+        assert!(matches!(
+            edge(&bad),
             Err(CaptureError::Corrupt { offset: 16, .. })
         ));
     }
@@ -983,14 +1039,16 @@ mod tests {
             Err(CaptureError::InvalidInput(_))
         ));
 
-        let cap = Capture {
-            header: Header::default(),
-            records: vec![Record::Unknown {
-                kind: RecordKind::OVERFLOW.0,
-                body: vec![],
-            }],
-        };
-        assert!(matches!(cap.to_bytes(), Err(CaptureError::InvalidInput(_))));
+        for kind in [RecordKind::OVERFLOW, RecordKind::EDGE] {
+            let cap = Capture {
+                header: Header::default(),
+                records: vec![Record::Unknown {
+                    kind: kind.0,
+                    body: vec![],
+                }],
+            };
+            assert!(matches!(cap.to_bytes(), Err(CaptureError::InvalidInput(_))));
+        }
     }
 
     #[test]

@@ -29,7 +29,8 @@ enum Command {
     ///
     /// Output is bounded: at most --limit lines, then a footer giving the
     /// --offset to continue from. Runs of identical transactions collapse
-    /// into one "xN identical" line.
+    /// into one "xN identical" line. Chip select edge records are hidden
+    /// unless --edges is given; the footer counts the hidden ones.
     Decode(DecodeArgs),
 
     /// Show what the selected device reports about itself.
@@ -81,7 +82,9 @@ struct DecodeArgs {
     offset: u64,
 
     /// Show only this chip select (device number), or "none" for traffic
-    /// with no chip select. Overflow records are always shown.
+    /// with no chip select. Overflow records are always shown. With
+    /// --edges, a CS edge is shown when the transaction it starts or ends
+    /// has this chip select; INT edges are always shown.
     #[arg(long, value_parser = parse_cs)]
     cs: Option<ChipSelect>,
 
@@ -92,6 +95,12 @@ struct DecodeArgs {
     /// Maximum byte columns shown per direction.
     #[arg(long, default_value_t = DEFAULT_MAX_BYTES, value_parser = parse_bytes)]
     bytes: usize,
+
+    /// Also print edge records (chip select and INT edges), one line each.
+    /// They never break a run of identical transactions: the edges inside
+    /// a collapsed run are counted on its line.
+    #[arg(long)]
+    edges: bool,
 }
 
 fn parse_limit(s: &str) -> Result<usize, String> {
@@ -130,13 +139,17 @@ fn main() -> ExitCode {
     }
 }
 
-/// Print the lines that follow the decoded records: where to continue when
-/// the limit was hit, or that the offset is past the end.
+/// Print the lines that follow the decoded records: how many edge records
+/// were hidden, where to continue when the limit was hit, or that the
+/// offset is past the end.
 fn write_footer<W: Write>(
     out: &mut W,
     opts: &DecodeOptions,
     summary: &DecodeSummary,
 ) -> io::Result<()> {
+    if summary.edges_hidden > 0 {
+        writeln!(out, "{}", decode::edges_hidden_line(summary.edges_hidden))?;
+    }
     if let Some(next) = summary.next_offset {
         writeln!(
             out,
@@ -180,6 +193,7 @@ fn run_decode(args: &DecodeArgs) -> ExitCode {
         cs: args.cs,
         collapse: !args.no_collapse,
         max_bytes: args.bytes,
+        edges: args.edges,
     };
     let stdout = io::stdout();
     let mut out = BufWriter::new(stdout.lock());

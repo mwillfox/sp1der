@@ -24,13 +24,30 @@
 //!   it has no timestamp), `to end of capture` when nothing follows it, or
 //!   `to end of readable data` when reading stopped on an error.
 //!
+//! **Edge records.** The analyzer records two chip select edges per
+//! transaction. They are hidden by default ([`DecodeOptions::edges`]) and
+//! counted in [`DecodeSummary::edges_hidden`], so a capture with edge
+//! records decodes to the same transaction lines, and the same collapsing,
+//! as one without. Shown, each is one line:
+//!
+//! ```text
+//! #0013  +1.209ms  edge CS falling
+//! ```
+//!
+//! Edge records never reset the collapse base, shown or hidden. When shown,
+//! the edges between the transactions of a collapsed run fold into the run
+//! line as a count (`x37 identical (74 edges), ...`); the edges before the
+//! run's first transaction and after its last one print as usual, since
+//! they belong to the transactions around the run.
+//!
 //! Output is bounded: at most [`DecodeOptions::limit`] lines, after which
 //! [`DecodeSummary::next_offset`] says where to continue.
 
 use std::io::Write;
 
-use sp1der_proto::{ChipSelect, tx_flags};
+use sp1der_proto::{ChipSelect, Edge, EdgeRecord, Signal, tx_flags};
 
+use crate::exi::UNVERIFIED_CS_ASSERT_EDGE;
 use crate::model::{Record, Transaction};
 use crate::sp1cap::{CaptureError, Header};
 use crate::text;
@@ -45,6 +62,15 @@ pub const DEFAULT_MAX_BYTES: usize = 16;
 /// single repeat prints normally, since collapsing it saves nothing.
 pub const MIN_COLLAPSE_RUN: u64 = 2;
 
+/// Most edge records the decoder holds back while it waits for the next
+/// transaction (to filter them by chip select, or to fold them into a
+/// collapsed run). Past this many in a row, the held edges are released as
+/// if a non-repeating record had arrived: they print, and a pending run
+/// ends at the first of them. Two edges per transaction is normal, so this
+/// is reached only by unusual captures (for example a long burst of INT
+/// edges), and it bounds memory on hostile input.
+pub const MAX_HELD_EDGES: usize = 64;
+
 /// What to print.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecodeOptions {
@@ -55,11 +81,23 @@ pub struct DecodeOptions {
     pub limit: usize,
     /// Show only transactions with this chip select. Overflow and unknown
     /// records are always shown, because they affect every device.
+    ///
+    /// Edge records carry a signal, not a chip select. A CS edge is kept
+    /// when the transaction it bounds has this chip select: an assert edge
+    /// (see [`UNVERIFIED_CS_ASSERT_EDGE`]) bounds the next transaction, a
+    /// deassert edge the previous one. A CS edge with no such neighbour (at
+    /// the start or end of the capture, next to an overflow, or next to a
+    /// transaction with no chip select) is kept, like an overflow. Edges on
+    /// other signals (INT) are not tied to a chip select and are always
+    /// kept.
     pub cs: Option<ChipSelect>,
     /// Collapse runs of identical transactions.
     pub collapse: bool,
     /// Maximum byte columns per direction (at least 1).
     pub max_bytes: usize,
+    /// Print edge records. When false (the default) they are skipped and
+    /// counted in [`DecodeSummary::edges_hidden`].
+    pub edges: bool,
 }
 
 impl Default for DecodeOptions {
@@ -70,6 +108,7 @@ impl Default for DecodeOptions {
             cs: None,
             collapse: true,
             max_bytes: DEFAULT_MAX_BYTES,
+            edges: false,
         }
     }
 }
@@ -87,6 +126,10 @@ pub struct DecodeSummary {
     /// The requested offset (non-zero) is at or past the end of the
     /// capture, so nothing could be shown.
     pub offset_past_end: bool,
+    /// Edge records skipped because [`DecodeOptions::edges`] is off. Counts
+    /// only edges the chip select filter keeps and, when the limit stopped
+    /// output, only those before [`DecodeSummary::next_offset`].
+    pub edges_hidden: u64,
 }
 
 /// A decode that stopped on an error, with what it did before the error.
@@ -166,6 +209,23 @@ pub fn format_cs(cs: ChipSelect) -> String {
     }
 }
 
+/// Format one edge line: `#0013  +1.209ms  edge CS falling`. A signal id
+/// with no name prints as `sigN`.
+pub fn format_edge(index: u64, e: &EdgeRecord) -> String {
+    let signal = match e.signal.name() {
+        Some(name) => name.to_string(),
+        None => format!("sig{}", e.signal.0),
+    };
+    let dir = match e.edge {
+        Edge::Falling => "falling",
+        Edge::Rising => "rising",
+    };
+    format!(
+        "#{index:04}  {}  edge {signal} {dir}",
+        text::rel_time(e.timestamp_ns)
+    )
+}
+
 /// Format any record as one line.
 pub fn format_record(index: u64, record: &Record, max_bytes: usize) -> String {
     match record {
@@ -181,6 +241,7 @@ pub fn format_record(index: u64, record: &Record, max_bytes: usize) -> String {
                 text::rel_time(o.timestamp_ns)
             )
         }
+        Record::Edge(e) => format_edge(index, e),
         Record::Unknown { kind, body } => {
             format!(
                 "#{index:04}  unknown record kind {kind:#04x} ({} bytes), skipped",
@@ -188,6 +249,13 @@ pub fn format_record(index: u64, record: &Record, max_bytes: usize) -> String {
             )
         }
     }
+}
+
+/// The footer line that says how many edge records were hidden:
+/// `-- 120 edge records hidden; --edges shows them`.
+pub fn edges_hidden_line(hidden: u64) -> String {
+    let what = if hidden == 1 { "record" } else { "records" };
+    format!("-- {hidden} edge {what} hidden; --edges shows them")
 }
 
 /// Maximum characters shown from a header string (source, firmware).
@@ -242,32 +310,86 @@ struct Run {
     first_index: u64,
     first: Transaction,
     count: u64,
+    /// Shown edge records folded into the run line.
+    edges: u64,
+    /// [`DecodeSummary::edges_hidden`] when the run started. If output
+    /// stops at the run, edges hidden after its start are not counted:
+    /// they come after the continuation offset.
+    hidden_before: u64,
 }
 
-struct Printer<'a, W> {
+/// Whether to go on decoding. `Stop` means the line limit was reached and
+/// [`DecodeSummary::next_offset`] is set.
+#[derive(PartialEq, Eq)]
+enum Flow {
+    Go,
+    Stop,
+}
+
+/// Decoder state. Records flow through two holding areas, both bounded by
+/// [`MAX_HELD_EDGES`] and both holding only edge records:
+///
+/// - `waiting`: edges whose chip select is not known yet. Under a chip
+///   select filter a CS assert edge waits for the transaction after it,
+///   and the edges after it queue behind it to keep their order.
+/// - `held`: shown edges after the collapse base. If the next shown
+///   transaction repeats the base, they fold into the run; otherwise they
+///   print before it.
+struct Decoder<'a, W> {
     out: &'a mut W,
     opts: &'a DecodeOptions,
-    lines: usize,
+    summary: &'a mut DecodeSummary,
+    /// Last transaction printed (or collapsed into), for repeat detection.
+    base: Option<Transaction>,
+    run: Option<Run>,
+    /// Chip select of the record before the waiting edges, when it is a
+    /// transaction with a chip select.
+    prev_cs: Option<ChipSelect>,
+    waiting: Vec<(u64, EdgeRecord)>,
+    held: Vec<(u64, EdgeRecord)>,
 }
 
-impl<W: Write> Printer<'_, W> {
-    /// Write a line unless the limit is reached. Returns whether it was
-    /// written.
-    fn line(&mut self, s: &str) -> Result<bool, CaptureError> {
-        if self.lines >= self.opts.limit.max(1) {
-            return Ok(false);
+impl<W: Write> Decoder<'_, W> {
+    /// Write a line for record `index` unless the limit is reached, in
+    /// which case `index` becomes the continuation offset.
+    fn line(&mut self, index: u64, s: &str) -> Result<Flow, CaptureError> {
+        if self.summary.lines >= self.opts.limit.max(1) {
+            self.summary.next_offset = Some(index);
+            return Ok(Flow::Stop);
         }
         writeln!(self.out, "{s}")?;
-        self.lines += 1;
-        Ok(true)
+        self.summary.lines += 1;
+        Ok(Flow::Go)
     }
 
-    /// Print a pending run. Returns whether it fit.
-    fn flush_run(&mut self, run: Run, end: RunEnd) -> Result<bool, CaptureError> {
+    /// Print the pending run, if any, then the held edges.
+    fn release(&mut self, end: RunEnd) -> Result<Flow, CaptureError> {
+        if let Some(run) = self.run.take() {
+            let end = match self.held.first() {
+                Some((index, e)) => RunEnd::Next {
+                    index: *index,
+                    ts: Some(e.timestamp_ns),
+                },
+                None => end,
+            };
+            if self.flush_run(run, end)? == Flow::Stop {
+                return Ok(Flow::Stop);
+            }
+        }
+        for (index, e) in std::mem::take(&mut self.held) {
+            if self.line(index, &format_edge(index, &e))? == Flow::Stop {
+                return Ok(Flow::Stop);
+            }
+        }
+        Ok(Flow::Go)
+    }
+
+    /// Print a run as one line (or, for a single repeat, as itself).
+    fn flush_run(&mut self, run: Run, end: RunEnd) -> Result<Flow, CaptureError> {
         if run.count < MIN_COLLAPSE_RUN {
             // Only one repeat: print it as a normal line.
             let line = format_transaction(run.first_index, &run.first, self.opts.max_bytes);
-            return self.line(&line);
+            return self.run_line(&run, &line);
         }
         let tail = match end {
             RunEnd::Next { ts: Some(ts), .. } => format!("next at {}", text::rel_time(ts)),
@@ -275,14 +397,175 @@ impl<W: Write> Printer<'_, W> {
             RunEnd::EndOfCapture => "to end of capture".to_string(),
             RunEnd::EndOfReadable => "to end of readable data".to_string(),
         };
+        let edges = match run.edges {
+            0 => String::new(),
+            1 => " (1 edge)".to_string(),
+            n => format!(" ({n} edges)"),
+        };
         let line = format!(
-            "#{:04}  {}  {}  x{} identical, {tail}",
+            "#{:04}  {}  {}  x{} identical{edges}, {tail}",
             run.first_index,
             text::rel_time(run.first.timestamp_ns),
             format_cs(run.first.cs),
             run.count,
         );
-        self.line(&line)
+        self.run_line(&run, &line)
+    }
+
+    fn run_line(&mut self, run: &Run, line: &str) -> Result<Flow, CaptureError> {
+        let flow = self.line(run.first_index, line)?;
+        if flow == Flow::Stop {
+            self.summary.edges_hidden = run.hidden_before;
+        }
+        Ok(flow)
+    }
+
+    /// Whether the chip select filter keeps an edge, given the chip selects
+    /// of the transactions before and after it (`None` when unknown).
+    fn keeps(&self, e: &EdgeRecord, next_cs: Option<ChipSelect>) -> bool {
+        let Some(filter) = self.opts.cs else {
+            return true;
+        };
+        if e.signal != Signal::CS {
+            return true;
+        }
+        let owner = if e.edge == UNVERIFIED_CS_ASSERT_EDGE {
+            next_cs
+        } else {
+            self.prev_cs
+        };
+        owner.is_none_or(|cs| cs == filter)
+    }
+
+    /// Whether an edge must wait for the next transaction before the chip
+    /// select filter can decide on it.
+    fn must_wait(&self, e: &EdgeRecord) -> bool {
+        self.opts.cs.is_some() && e.signal == Signal::CS && e.edge == UNVERIFIED_CS_ASSERT_EDGE
+    }
+
+    fn edge(&mut self, index: u64, e: EdgeRecord) -> Result<Flow, CaptureError> {
+        if self.waiting.is_empty() && !self.must_wait(&e) {
+            let keep = self.keeps(&e, None);
+            return self.filtered_edge(index, e, keep);
+        }
+        self.waiting.push((index, e));
+        if self.waiting.len() > MAX_HELD_EDGES {
+            return self.resolve_waiting(None);
+        }
+        Ok(Flow::Go)
+    }
+
+    /// Decide on the waiting edges, now that the transaction after them is
+    /// known (`next_cs`), or that none follows directly (`None`).
+    fn resolve_waiting(&mut self, next_cs: Option<ChipSelect>) -> Result<Flow, CaptureError> {
+        for (index, e) in std::mem::take(&mut self.waiting) {
+            let keep = self.keeps(&e, next_cs);
+            if self.filtered_edge(index, e, keep)? == Flow::Stop {
+                return Ok(Flow::Stop);
+            }
+        }
+        Ok(Flow::Go)
+    }
+
+    /// An edge the chip select filter has decided on.
+    fn filtered_edge(
+        &mut self,
+        index: u64,
+        e: EdgeRecord,
+        keep: bool,
+    ) -> Result<Flow, CaptureError> {
+        if !keep {
+            return Ok(Flow::Go);
+        }
+        if !self.opts.edges {
+            self.summary.edges_hidden += 1;
+            return Ok(Flow::Go);
+        }
+        if self.opts.collapse && self.base.is_some() {
+            self.held.push((index, e));
+            if self.held.len() > MAX_HELD_EDGES {
+                return self.release(RunEnd::EndOfCapture);
+            }
+            return Ok(Flow::Go);
+        }
+        self.line(index, &format_edge(index, &e))
+    }
+
+    fn transaction(&mut self, index: u64, t: Transaction) -> Result<Flow, CaptureError> {
+        let cs = (t.cs != ChipSelect::NONE).then_some(t.cs);
+        if self.resolve_waiting(cs)? == Flow::Stop {
+            return Ok(Flow::Stop);
+        }
+        self.prev_cs = cs;
+        if self.opts.cs.is_some_and(|f| f != t.cs) {
+            return Ok(Flow::Go);
+        }
+        if self.opts.collapse && self.base.as_ref().is_some_and(|b| t.same_traffic(b)) {
+            match &mut self.run {
+                Some(r) => {
+                    r.count += 1;
+                    r.edges += self.held.len() as u64;
+                    self.held.clear();
+                }
+                None => {
+                    // The edges between the base and its first repeat
+                    // belong to those two printed transactions: print them.
+                    if self.release(RunEnd::EndOfCapture)? == Flow::Stop {
+                        return Ok(Flow::Stop);
+                    }
+                    self.run = Some(Run {
+                        first_index: index,
+                        first: t,
+                        count: 1,
+                        edges: 0,
+                        hidden_before: self.summary.edges_hidden,
+                    });
+                }
+            }
+            return Ok(Flow::Go);
+        }
+        let end = RunEnd::Next {
+            index,
+            ts: Some(t.timestamp_ns),
+        };
+        if self.release(end)? == Flow::Stop {
+            return Ok(Flow::Stop);
+        }
+        let line = format_transaction(index, &t, self.opts.max_bytes);
+        if self.line(index, &line)? == Flow::Stop {
+            return Ok(Flow::Stop);
+        }
+        self.base = Some(t);
+        Ok(Flow::Go)
+    }
+
+    /// An overflow or unknown record: always shown, and it breaks a run.
+    fn other(&mut self, index: u64, record: &Record) -> Result<Flow, CaptureError> {
+        if self.resolve_waiting(None)? == Flow::Stop {
+            return Ok(Flow::Stop);
+        }
+        self.prev_cs = None;
+        let end = RunEnd::Next {
+            index,
+            ts: record.timestamp_ns(),
+        };
+        if self.release(end)? == Flow::Stop {
+            return Ok(Flow::Stop);
+        }
+        let line = format_record(index, record, self.opts.max_bytes);
+        if self.line(index, &line)? == Flow::Stop {
+            return Ok(Flow::Stop);
+        }
+        self.base = None;
+        Ok(Flow::Go)
+    }
+
+    /// No more records: print what is pending.
+    fn finish(&mut self, end: RunEnd) -> Result<Flow, CaptureError> {
+        if self.resolve_waiting(None)? == Flow::Stop {
+            return Ok(Flow::Stop);
+        }
+        self.release(end)
     }
 }
 
@@ -302,104 +585,55 @@ where
     I: IntoIterator<Item = Result<Record, CaptureError>>,
     W: Write,
 {
-    let mut p = Printer {
+    let mut summary = DecodeSummary::default();
+    let mut d = Decoder {
         out,
         opts,
-        lines: 0,
+        summary: &mut summary,
+        base: None,
+        run: None,
+        prev_cs: None,
+        waiting: Vec::new(),
+        held: Vec::new(),
     };
-    let mut summary = DecodeSummary::default();
-    let result = decode_inner(records, &mut p, &mut summary);
-    summary.lines = p.lines;
-    match result {
+    match decode_inner(records, &mut d) {
         Ok(()) => Ok(summary),
         Err(error) => Err(DecodeFailure { error, summary }),
     }
 }
 
-fn decode_inner<I, W>(
-    records: I,
-    p: &mut Printer<'_, W>,
-    summary: &mut DecodeSummary,
-) -> Result<(), CaptureError>
+fn decode_inner<I, W>(records: I, d: &mut Decoder<'_, W>) -> Result<(), CaptureError>
 where
     I: IntoIterator<Item = Result<Record, CaptureError>>,
     W: Write,
 {
-    let opts = p.opts;
-    // Last transaction printed (or collapsed into), for repeat detection.
-    let mut base: Option<Transaction> = None;
-    let mut run: Option<Run> = None;
-
+    let offset = d.opts.offset;
     for (index, item) in records.into_iter().enumerate() {
         let index = index as u64;
         let record = match item {
             Ok(r) => r,
             Err(e) => {
-                if let Some(r) = run.take() {
-                    let first_index = r.first_index;
-                    if !p.flush_run(r, RunEnd::EndOfReadable)? {
-                        summary.next_offset = Some(first_index);
-                    }
-                }
+                d.finish(RunEnd::EndOfReadable)?;
                 return Err(e);
             }
         };
-        summary.records_read += 1;
-        if index < opts.offset {
+        d.summary.records_read += 1;
+        if index < offset {
             continue;
         }
-        if let (Some(cs), Record::Transaction(t)) = (opts.cs, &record)
-            && t.cs != cs
-        {
-            continue;
-        }
-
-        if opts.collapse
-            && let (Record::Transaction(t), Some(b)) = (&record, &base)
-            && t.same_traffic(b)
-        {
-            match &mut run {
-                Some(r) => r.count += 1,
-                None => {
-                    run = Some(Run {
-                        first_index: index,
-                        first: t.clone(),
-                        count: 1,
-                    })
-                }
-            }
-            continue;
-        }
-
-        if let Some(r) = run.take() {
-            let first_index = r.first_index;
-            let end = RunEnd::Next {
-                index,
-                ts: record.timestamp_ns(),
-            };
-            if !p.flush_run(r, end)? {
-                summary.next_offset = Some(first_index);
-                return Ok(());
-            }
-        }
-        let line = format_record(index, &record, opts.max_bytes);
-        if !p.line(&line)? {
-            summary.next_offset = Some(index);
+        let flow = match record {
+            Record::Transaction(t) => d.transaction(index, t)?,
+            Record::Edge(e) => d.edge(index, e)?,
+            other => d.other(index, &other)?,
+        };
+        if flow == Flow::Stop {
             return Ok(());
         }
-        base = match record {
-            Record::Transaction(t) => Some(t),
-            _ => None,
-        };
     }
-
-    if let Some(r) = run.take() {
-        let first_index = r.first_index;
-        if !p.flush_run(r, RunEnd::EndOfCapture)? {
-            summary.next_offset = Some(first_index);
-        }
+    if d.finish(RunEnd::EndOfCapture)? == Flow::Stop {
+        return Ok(());
     }
-    summary.offset_past_end = opts.offset > 0 && opts.offset >= summary.records_read;
+    d.summary.offset_past_end = offset > 0 && offset >= d.summary.records_read;
     Ok(())
 }
 
@@ -720,6 +954,311 @@ mod tests {
         };
         assert!(!run(recs.clone(), &opts).1.offset_past_end);
         assert!(!run(vec![], &DecodeOptions::default()).1.offset_past_end);
+    }
+
+    fn edge(ts: u64, signal: Signal, edge: Edge) -> Record {
+        Record::Edge(EdgeRecord {
+            timestamp_ns: ts,
+            signal,
+            edge,
+        })
+    }
+
+    /// A CS-framed transaction as the analyzer records it: assert edge,
+    /// transaction, deassert edge.
+    fn framed(t: Record) -> Vec<Record> {
+        let Record::Transaction(tx) = &t else {
+            panic!("not a transaction")
+        };
+        let ts = tx.timestamp_ns;
+        vec![
+            edge(ts, Signal::CS, Edge::Falling),
+            t,
+            edge(ts + 1, Signal::CS, Edge::Rising),
+        ]
+    }
+
+    fn edges_on() -> DecodeOptions {
+        DecodeOptions {
+            edges: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn edge_line_format() {
+        let e = EdgeRecord {
+            timestamp_ns: 1_209_000,
+            signal: Signal::CS,
+            edge: Edge::Falling,
+        };
+        assert_eq!(format_edge(13, &e), "#0013  +1.209ms  edge CS falling");
+        let e = EdgeRecord {
+            signal: Signal(40),
+            edge: Edge::Rising,
+            ..e
+        };
+        assert_eq!(format_edge(13, &e), "#0013  +1.209ms  edge sig40 rising");
+        assert_eq!(
+            edges_hidden_line(1),
+            "-- 1 edge record hidden; --edges shows them"
+        );
+    }
+
+    #[test]
+    fn hidden_edges_do_not_break_a_run() {
+        let mut recs = Vec::new();
+        for ts in [0, 10, 20, 30] {
+            recs.extend(framed(poll(ts)));
+        }
+        recs.extend(framed(Record::tx(40, 0, ChipSelect(2), &[1], &[])));
+        let (s, sum) = run(recs, &DecodeOptions::default());
+        assert_eq!(
+            s.lines().collect::<Vec<_>>(),
+            vec![
+                "#0001  +0ns  cs2  27.0MHz  out 80 00 00 00 | in -- -- -- --",
+                "#0004  +10ns  cs2  x3 identical, next at +40ns",
+                "#0013  +40ns  cs2  ?MHz  out 01 | in --",
+            ]
+        );
+        assert_eq!(sum.edges_hidden, 10);
+        assert_eq!(sum.records_read, 15);
+    }
+
+    #[test]
+    fn shown_edges_fold_inside_a_run_only() {
+        let mut recs = Vec::new();
+        for ts in [0, 10, 20, 30] {
+            recs.extend(framed(poll(ts)));
+        }
+        recs.extend(framed(Record::tx(40, 0, ChipSelect(2), &[1], &[])));
+        let (s, sum) = run(recs, &edges_on());
+        assert_eq!(
+            s.lines().collect::<Vec<_>>(),
+            vec![
+                "#0000  +0ns  edge CS falling",
+                "#0001  +0ns  cs2  27.0MHz  out 80 00 00 00 | in -- -- -- --",
+                // The edges between the base and the run belong to them.
+                "#0002  +1ns  edge CS rising",
+                "#0003  +10ns  edge CS falling",
+                // The 4 edges between the run's 3 transactions fold.
+                "#0004  +10ns  cs2  x3 identical (4 edges), next at +31ns",
+                "#0011  +31ns  edge CS rising",
+                "#0012  +40ns  edge CS falling",
+                "#0013  +40ns  cs2  ?MHz  out 01 | in --",
+                "#0014  +41ns  edge CS rising",
+            ]
+        );
+        assert_eq!(sum.edges_hidden, 0);
+    }
+
+    #[test]
+    fn shown_edges_around_a_single_repeat_print_in_order() {
+        let mut recs = Vec::new();
+        recs.extend(framed(poll(0)));
+        recs.extend(framed(poll(10)));
+        recs.extend(framed(Record::tx(20, 0, ChipSelect(2), &[1], &[])));
+        let (s, _) = run(recs.clone(), &edges_on());
+        let all: Vec<String> = recs
+            .iter()
+            .enumerate()
+            .map(|(i, r)| format_record(i as u64, r, 16))
+            .collect();
+        assert_eq!(s.lines().collect::<Vec<_>>(), all);
+        // So does a single repeat at the end of the capture.
+        let (s, _) = run(recs[..6].to_vec(), &edges_on());
+        assert_eq!(s.lines().collect::<Vec<_>>(), all[..6]);
+    }
+
+    #[test]
+    fn run_ends_at_its_trailing_edge_or_the_end() {
+        let mut recs = Vec::new();
+        for ts in [0, 10, 20] {
+            recs.extend(framed(poll(ts)));
+        }
+        let (s, _) = run(recs.clone(), &edges_on());
+        assert_eq!(
+            s.lines().nth(4).unwrap(),
+            "#0004  +10ns  cs2  x2 identical (2 edges), next at +21ns"
+        );
+        // Without the last deassert edge, nothing follows the run.
+        recs.pop();
+        let (s, _) = run(recs, &edges_on());
+        assert_eq!(
+            s.lines().last().unwrap(),
+            "#0004  +10ns  cs2  x2 identical (2 edges), to end of capture"
+        );
+    }
+
+    #[test]
+    fn cs_filter_attributes_cs_edges_to_their_transaction() {
+        let other = |ts| Record::tx(ts, 0, ChipSelect(1), &[ts as u8], &[]);
+        let mut recs = Vec::new();
+        recs.extend(framed(poll(0)));
+        recs.extend(framed(other(10)));
+        recs.push(edge(15, Signal::INT, Edge::Falling));
+        recs.extend(framed(poll(20)));
+        recs.extend(framed(other(30)));
+        recs.extend(framed(poll(40)));
+        let opts = DecodeOptions {
+            cs: Some(ChipSelect(2)),
+            ..edges_on()
+        };
+        let (s, _) = run(recs.clone(), &opts);
+        assert_eq!(
+            s.lines().collect::<Vec<_>>(),
+            vec![
+                "#0000  +0ns  edge CS falling",
+                "#0001  +0ns  cs2  27.0MHz  out 80 00 00 00 | in -- -- -- --",
+                "#0002  +1ns  edge CS rising",
+                // The cs1 window's edges (#0003, #0005) are filtered out;
+                // INT is not tied to a chip select.
+                "#0006  +15ns  edge INT falling",
+                "#0007  +20ns  edge CS falling",
+                "#0008  +20ns  cs2  x2 identical (2 edges), next at +41ns",
+                "#0015  +41ns  edge CS rising",
+            ]
+        );
+        // Hidden, the same edges are counted: 6 CS edges and 1 INT edge.
+        let opts = DecodeOptions {
+            cs: Some(ChipSelect(2)),
+            ..Default::default()
+        };
+        let (_, sum) = run(recs.clone(), &opts);
+        assert_eq!(sum.edges_hidden, 7);
+        let opts = DecodeOptions {
+            cs: Some(ChipSelect(1)),
+            ..Default::default()
+        };
+        let (_, sum) = run(recs, &opts);
+        assert_eq!(sum.edges_hidden, 5);
+    }
+
+    #[test]
+    fn cs_edges_with_no_neighbour_are_kept() {
+        let recs = vec![
+            // No transaction before this deassert edge.
+            edge(0, Signal::CS, Edge::Rising),
+            Record::tx(1, 0, ChipSelect(1), &[1], &[]),
+            Record::Overflow(OverflowRecord {
+                timestamp_ns: 2,
+                lost: 0,
+            }),
+            // No transaction after this assert edge.
+            edge(3, Signal::CS, Edge::Falling),
+        ];
+        let opts = DecodeOptions {
+            cs: Some(ChipSelect(2)),
+            ..edges_on()
+        };
+        let (s, _) = run(recs, &opts);
+        assert_eq!(
+            s.lines().collect::<Vec<_>>(),
+            vec![
+                "#0000  +0ns  edge CS rising",
+                "#0002  +2ns  OVERFLOW  unknown number of transactions lost",
+                "#0003  +3ns  edge CS falling",
+            ]
+        );
+    }
+
+    #[test]
+    fn too_many_held_edges_end_the_run() {
+        let mut recs = vec![poll(0), poll(1), poll(2)];
+        let n = MAX_HELD_EDGES as u64 + 1;
+        recs.extend((0..n).map(|i| edge(3 + i, Signal::INT, Edge::Rising)));
+        recs.push(poll(100));
+        let (s, _) = run(recs, &edges_on());
+        let lines: Vec<&str> = s.lines().collect();
+        assert_eq!(lines[1], "#0001  +1ns  cs2  x2 identical, next at +3ns");
+        assert_eq!(lines.len(), 2 + n as usize + 1);
+        // The base survives the released edges: the last transaction still
+        // repeats it, and prints in full only because a single repeat does.
+        assert_eq!(
+            *lines.last().unwrap(),
+            format!(
+                "#{:04}  +100ns  cs2  27.0MHz  out 80 00 00 00 | in -- -- -- --",
+                3 + n
+            )
+        );
+    }
+
+    #[test]
+    fn too_many_waiting_edges_are_released_in_order() {
+        let mut recs = vec![poll(0)];
+        let n = MAX_HELD_EDGES as u64 + 1;
+        // Assert edges wait for the next transaction under a filter.
+        recs.extend((0..n).map(|i| edge(1 + i, Signal::CS, Edge::Falling)));
+        let opts = DecodeOptions {
+            cs: Some(ChipSelect(2)),
+            collapse: false,
+            ..edges_on()
+        };
+        let (s, _) = run(recs, &opts);
+        let idx: Vec<u64> = s.lines().map(|l| l[1..5].parse().unwrap()).collect();
+        assert_eq!(idx, (0..=n).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn limit_on_an_edge_line_continues_at_that_edge() {
+        let mut recs = Vec::new();
+        for ts in [0, 10, 20] {
+            recs.extend(framed(poll(ts)));
+        }
+        recs.extend(framed(Record::tx(40, 0, ChipSelect(2), &[1], &[])));
+        let opts = DecodeOptions {
+            limit: 6,
+            ..edges_on()
+        };
+        let (s, sum) = run(recs, &opts);
+        // Lines: #0000 #0001 #0002 #0003, the run at #0004, then #0008.
+        // The next line would be the edge #0009.
+        assert_eq!(s.lines().count(), 6);
+        assert_eq!(s.lines().last().unwrap(), "#0008  +21ns  edge CS rising");
+        assert_eq!(sum.next_offset, Some(9));
+    }
+
+    #[test]
+    fn hidden_count_stops_at_the_continuation_offset() {
+        let mut recs = Vec::new();
+        recs.extend(framed(Record::tx(0, 0, ChipSelect(2), &[1], &[])));
+        for ts in [10, 20, 30, 40] {
+            recs.extend(framed(poll(ts)));
+        }
+        let opts = DecodeOptions {
+            limit: 2,
+            ..Default::default()
+        };
+        let (s, sum) = run(recs, &opts);
+        assert_eq!(s.lines().count(), 2);
+        // The run from #0007 did not fit: only the edges before it count.
+        assert_eq!(sum.next_offset, Some(7));
+        assert_eq!(sum.edges_hidden, 5);
+    }
+
+    #[test]
+    fn read_error_releases_held_edges() {
+        let items = vec![
+            Ok(poll(0)),
+            Ok(poll(1)),
+            Ok(poll(2)),
+            Ok(edge(3, Signal::CS, Edge::Rising)),
+            Err(truncated()),
+        ];
+        let mut out = Vec::new();
+        let err = decode(items, &edges_on(), &mut out).unwrap_err();
+        assert!(matches!(err.error, CaptureError::Truncated { .. }));
+        assert_eq!(
+            String::from_utf8(out)
+                .unwrap()
+                .lines()
+                .skip(1)
+                .collect::<Vec<_>>(),
+            vec![
+                "#0001  +1ns  cs2  x2 identical, next at +3ns",
+                "#0003  +3ns  edge CS rising",
+            ]
+        );
     }
 
     #[test]

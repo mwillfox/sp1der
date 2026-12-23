@@ -836,6 +836,9 @@ fn preview(out: &mut impl Write, path: &Path, limit: usize) -> io::Result<()> {
         Ok(s) => s,
         Err(DecodeFailure { error, .. }) => return Err(io::Error::other(error)),
     };
+    if summary.edges_hidden > 0 {
+        writeln!(out, "{}", decode::edges_hidden_line(summary.edges_hidden))?;
+    }
     if let Some(next) = summary.next_offset {
         writeln!(
             out,

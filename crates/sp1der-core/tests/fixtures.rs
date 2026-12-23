@@ -21,6 +21,10 @@ const TRUNCATE_BYTES: usize = 7;
 /// `docs/sp1cap-format.md`.
 const SYNTHETIC_BASIC_RECORDS: usize = 60;
 
+/// Record count of `synthetic-edges.sp1cap`, as documented in
+/// `docs/sp1cap-format.md`.
+const SYNTHETIC_EDGES_RECORDS: usize = 174;
+
 fn fixtures_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures")
 }
@@ -63,6 +67,16 @@ fn synthetic_basic_is_up_to_date() {
     assert_eq!(cap.records, generated.records);
     assert_eq!(cap.records.len(), SYNTHETIC_BASIC_RECORDS);
     assert_eq!(cap.to_bytes().unwrap(), bytes);
+}
+
+#[test]
+fn synthetic_edges_is_up_to_date() {
+    let generated = synth::generate_with_edges(synth::FIXTURE_SEED);
+    let bytes = generated.to_bytes().unwrap();
+    check("synthetic-edges.sp1cap", &bytes);
+    let cap = Capture::from_bytes(&bytes).unwrap();
+    assert_eq!(cap.records, generated.records);
+    assert_eq!(cap.records.len(), SYNTHETIC_EDGES_RECORDS);
 }
 
 #[test]

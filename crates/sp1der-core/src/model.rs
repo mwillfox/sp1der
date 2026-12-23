@@ -5,7 +5,9 @@
 //! sent on DI, when it started, and the measured clock. Nothing here knows
 //! about specific devices; device decoders build on top of this.
 
-pub use sp1der_proto::{ChipSelect, OverflowRecord, PinAssignment, Signal, tx_flags};
+pub use sp1der_proto::{
+    ChipSelect, Edge, EdgeRecord, OverflowRecord, PinAssignment, Signal, tx_flags,
+};
 
 /// One EXI transaction.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,6 +46,10 @@ pub enum Record {
     Transaction(Transaction),
     /// Capture data was lost at this point.
     Overflow(OverflowRecord),
+    /// A signal changed level. The analyzer records one for each chip
+    /// select edge, so each transaction's window has exact start and end
+    /// times, and one for each INT edge.
+    Edge(EdgeRecord),
     /// A record kind this version does not understand. Kept so files
     /// round-trip unchanged.
     Unknown {
@@ -72,6 +78,7 @@ impl Record {
         match self {
             Record::Transaction(t) => Some(t.timestamp_ns),
             Record::Overflow(o) => Some(o.timestamp_ns),
+            Record::Edge(e) => Some(e.timestamp_ns),
             Record::Unknown { .. } => None,
         }
     }
