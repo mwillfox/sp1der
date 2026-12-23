@@ -35,10 +35,12 @@
 //! ```
 //!
 //! Edge records never reset the collapse base, shown or hidden. When shown,
-//! the edges between the transactions of a collapsed run fold into the run
-//! line as a count (`x37 identical (74 edges), ...`); the edges before the
-//! run's first transaction and after its last one print as usual, since
-//! they belong to the transactions around the run.
+//! the CS edges between the transactions of a collapsed run fold into the
+//! run line as a count (`x37 identical (74 edges), ...`); the edges before
+//! the run's first transaction and after its last one print as usual, since
+//! they belong to the transactions around the run. Any other shown edge
+//! (INT) ends the run and prints in order, so an interrupt is never hidden
+//! inside a count; the repeats after it start a new run.
 //!
 //! Output is bounded: at most [`DecodeOptions::limit`] lines, after which
 //! [`DecodeSummary::next_offset`] says where to continue.
@@ -310,7 +312,7 @@ struct Run {
     first_index: u64,
     first: Transaction,
     count: u64,
-    /// Shown edge records folded into the run line.
+    /// Shown CS edge records folded into the run line.
     edges: u64,
     /// [`DecodeSummary::edges_hidden`] when the run started. If output
     /// stops at the run, edges hidden after its start are not counted:
@@ -483,7 +485,9 @@ impl<W: Write> Decoder<'_, W> {
         }
         if self.opts.collapse && self.base.is_some() {
             self.held.push((index, e));
-            if self.held.len() > MAX_HELD_EDGES {
+            // Only CS edges fold into a run: any other edge (an interrupt)
+            // ends it and prints, in order, with the edges held before it.
+            if e.signal != Signal::CS || self.held.len() > MAX_HELD_EDGES {
                 return self.release(RunEnd::EndOfCapture);
             }
             return Ok(Flow::Go);
@@ -619,6 +623,13 @@ where
         };
         d.summary.records_read += 1;
         if index < offset {
+            // Not shown, but still the context the first shown edges are
+            // attributed in under a chip select filter.
+            match &record {
+                Record::Transaction(t) => d.prev_cs = (t.cs != ChipSelect::NONE).then_some(t.cs),
+                Record::Edge(_) => {}
+                _ => d.prev_cs = None,
+            }
             continue;
         }
         let flow = match record {
@@ -1166,7 +1177,7 @@ mod tests {
     fn too_many_held_edges_end_the_run() {
         let mut recs = vec![poll(0), poll(1), poll(2)];
         let n = MAX_HELD_EDGES as u64 + 1;
-        recs.extend((0..n).map(|i| edge(3 + i, Signal::INT, Edge::Rising)));
+        recs.extend((0..n).map(|i| edge(3 + i, Signal::CS, Edge::Rising)));
         recs.push(poll(100));
         let (s, _) = run(recs, &edges_on());
         let lines: Vec<&str> = s.lines().collect();
@@ -1259,6 +1270,74 @@ mod tests {
                 "#0003  +3ns  edge CS rising",
             ]
         );
+    }
+
+    #[test]
+    fn paging_keeps_the_cs_context_of_skipped_records() {
+        let recs = vec![
+            Record::tx(0, 0, ChipSelect(2), &[1], &[]),
+            Record::tx(1, 0, ChipSelect(1), &[2], &[]),
+            edge(2, Signal::INT, Edge::Falling),
+            // cs1's deassert edge.
+            edge(3, Signal::CS, Edge::Rising),
+        ];
+        let opts = DecodeOptions {
+            cs: Some(ChipSelect(2)),
+            ..edges_on()
+        };
+        let (full, _) = run(recs.clone(), &opts);
+        let index = |s: &str| s.lines().map(|l| l[..5].to_string()).collect::<Vec<_>>();
+        assert_eq!(index(&full), vec!["#0000", "#0002"]);
+        let (page1, sum) = run(
+            recs.clone(),
+            &DecodeOptions {
+                limit: 1,
+                ..opts.clone()
+            },
+        );
+        assert_eq!(sum.next_offset, Some(2));
+        let (page2, _) = run(recs, &DecodeOptions { offset: 2, ..opts });
+        assert_eq!(index(&(page1 + &page2)), index(&full));
+    }
+
+    #[test]
+    fn an_int_edge_ends_a_run() {
+        let mut recs = Vec::new();
+        for ts in [0, 10, 20] {
+            recs.extend(framed(poll(ts)));
+        }
+        recs.push(edge(25, Signal::INT, Edge::Falling));
+        recs.push(edge(26, Signal::INT, Edge::Rising));
+        for ts in [30, 40, 50] {
+            recs.extend(framed(poll(ts)));
+        }
+        let (s, _) = run(recs.clone(), &edges_on());
+        assert_eq!(
+            s.lines().collect::<Vec<_>>(),
+            vec![
+                "#0000  +0ns  edge CS falling",
+                "#0001  +0ns  cs2  27.0MHz  out 80 00 00 00 | in -- -- -- --",
+                "#0002  +1ns  edge CS rising",
+                "#0003  +10ns  edge CS falling",
+                "#0004  +10ns  cs2  x2 identical (2 edges), next at +21ns",
+                "#0008  +21ns  edge CS rising",
+                "#0009  +25ns  edge INT falling",
+                "#0010  +26ns  edge INT rising",
+                "#0011  +30ns  edge CS falling",
+                "#0012  +30ns  cs2  x3 identical (4 edges), next at +51ns",
+                "#0019  +51ns  edge CS rising",
+            ]
+        );
+        // Hidden, the interrupt changes nothing: one run of 5 repeats.
+        let (s, sum) = run(recs, &DecodeOptions::default());
+        assert_eq!(
+            s.lines().collect::<Vec<_>>(),
+            vec![
+                "#0001  +0ns  cs2  27.0MHz  out 80 00 00 00 | in -- -- -- --",
+                "#0004  +10ns  cs2  x5 identical, to end of capture",
+            ]
+        );
+        assert_eq!(sum.edges_hidden, 14);
     }
 
     #[test]
